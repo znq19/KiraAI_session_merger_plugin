@@ -322,12 +322,24 @@ async def main():
                     OpenAIMessage(role="assistant", content="a0")]
         check("L3 记忆与请求都有摘要头时判定一致",
               not plugin_cls._mirror_req_mismatch(memory, req_msgs))
-        # 请求级额外桥接摘要（磁盘没有）：两侧都忽略 → 仍一致
+        # 请求级额外桥接摘要（磁盘没有摘要）：两侧都忽略 → 仍一致
         req_msgs2 = [OpenAIMessage(role="user", content="[前情摘要|系统注入] x\nBRIDGE")] + req_msgs[1:]
+        mem_no_summary = [[{"role": "user", "content": "u0"}, {"role": "assistant", "content": "a0"}]]
         check("L3 请求级桥接摘要不误判不一致",
-              not plugin_cls._mirror_req_mismatch(memory, req_msgs2))
+              not plugin_cls._mirror_req_mismatch(mem_no_summary, req_msgs2))
         check("L3 真正消息不同仍判不一致",
               plugin_cls._mirror_req_mismatch(memory, [OpenAIMessage(role="user", content="DIFF")]))
+        # 3.5.x 补丁：镜像旧摘要 vs 请求新摘要（同秒改写）必须判不一致，触发单 sid 刷新
+        old_mem = [[smsg, {"role": "user", "content": "u0"}, {"role": "assistant", "content": "a0"}]]
+        new_req = [OpenAIMessage(**sum_mod.build_summary_chunk("NEW-HEAD")[0]),
+                   OpenAIMessage(role="user", content="u0"),
+                   OpenAIMessage(role="assistant", content="a0")]
+        check("L3 镜像旧摘要/请求新摘要判不一致",
+              plugin_cls._mirror_req_mismatch(old_mem, new_req))
+        # 镜像无摘要、请求有请求级桥接摘要：不算不一致（避免每请求刷库）
+        mem_no_sum = [[{"role": "user", "content": "u0"}, {"role": "assistant", "content": "a0"}]]
+        check("L3 镜像无摘要/请求仅桥接摘要不误判",
+              not plugin_cls._mirror_req_mismatch(mem_no_sum, new_req))
 
     # ── 7. L-5 谱系：重开后旧 pending 被拒绝 ──
     sid_g = "qq:gm:940001"

@@ -1244,15 +1244,19 @@ class SessionMergerPlugin(BasePlugin):
         self._memory_write_wrapped = False
 
     async def _on_session_memory_written(self, event):
-        # 外部写入后镜像即过期（3.0）；2.x live dict 直通此调用不做事
-        try:
-            from .session_mirror import invalidate_mirror
-            invalidate_mirror(getattr(self.ctx, "session_mgr", None))
-        except Exception:
-            pass
-        """框架会话记忆被写入：写入为空（用户清空会话）时丢弃该会话的摘要状态。"""
+        """框架会话记忆被写入：写入为空（用户清空会话）时丢弃该会话的摘要状态。
+
+        外部写入（ADS/reboot/用户）后按 sid 失效镜像条目（pop + ts=0）：
+        只设 ts=0 时，同秒内 chunk 数不变、updated_at 不变的内容改写（例如仅替换
+        头部摘要）会被增量刷新误判为"没变化"而保留旧内容。
+        """
         payload = getattr(event, "payload", None) or {}
         sid = payload.get("session")
+        try:
+            from .session_mirror import invalidate_mirror
+            invalidate_mirror(getattr(self.ctx, "session_mgr", None), sid)
+        except Exception:
+            pass
         if sid and not payload.get("new_memory"):
             self._forget_session_state(sid)
 
@@ -2038,6 +2042,28 @@ class SessionMergerPlugin(BasePlugin):
             else:
                 c = getattr(m, "content", "")
             return isinstance(c, str) and c.startswith(SUMMARY_MARKER)
+
+        def _content(m):
+            if isinstance(m, dict):
+                return m.get("content", "")
+            return getattr(m, "content", "")
+
+        # 摘要头内容对比：镜像里有摘要、而请求头摘要与它不一致（例如 ADS 同秒内
+        # 刚改写摘要头，事件还没被消费）→ 判不一致并刷新，避免合并视图同时出现
+        # 旧的（来自镜像）和新的（来自请求）两份摘要。
+        # 镜像没有摘要而请求有（ADS 请求级截断桥）不算不一致（磁盘本来就没有）。
+        mirror_head = ""
+        if memory and memory[0]:
+            first = memory[0][0]
+            if _is_summary(first):
+                mirror_head = str(_content(first) or "")
+        req_head = ""
+        for m in req_messages or []:
+            if _is_summary(m):
+                req_head = str(_content(m) or "")
+                break
+        if mirror_head and mirror_head != req_head:
+            return True
 
         mirror_flat = [
             m for c in (memory or []) for m in c
