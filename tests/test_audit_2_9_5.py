@@ -606,6 +606,12 @@ async def main():
     check("P2 未生成摘要成员保留旧 store（不提前 pop）",
           _st_data.get("a") == "OLD-A" and "b" not in _st_data, _st_data)
 
+    # P3：任务 finally 身份守卫（源码级防回归：去掉任一守卫会立刻失败）
+    _me_src = Path(me.__file__).read_text(encoding="utf-8")
+    check("P3 任务 finally 身份守卫齐全（>=4 处 current_task）",
+          _me_src.count("is asyncio.current_task()") >= 4,
+          _me_src.count("is asyncio.current_task()"))
+
     print("=" * 60)
     failed = [r for r in RESULTS if not r[1]]
     print(f"TOTAL {len(RESULTS) - len(failed)}/{len(RESULTS)} passed")

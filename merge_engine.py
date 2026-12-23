@@ -510,7 +510,7 @@ class MergeEngine:
                     for _s in reset_members:
                         self._reset_gen[_s] = self._reset_gen.get(_s, 0) + 1
                     # 线程内同步累计摘要存储：即使调用方超时（to_thread 不可取消），
-                    # 磁盘与 store 也保持一致（无摘要的成员清掉旧条目）
+                    # 磁盘与 store 也保持一致（未生成摘要的成员保留旧累计 store）
                     if summary_texts is not None:
                         try:
                             self._update_store_after_reset(
@@ -1841,7 +1841,7 @@ class MergeEngine:
         ok = sum(1 for v in results.values() if isinstance(v, int) and v >= 0)
         fail = len(results) - ok
 
-        # 累计摘要落盘（无摘要的成员清掉旧条目，防止旧摘要污染）
+        # 累计摘要落盘（未生成摘要的成员保留旧累计 store，交由 base 对账/async 补写）
         self._update_store_after_reset(members, finals)
         # 谱系 +1：手动硬重开后旧预热结果全部失效
         for _s in members:
