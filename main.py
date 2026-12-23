@@ -1281,15 +1281,21 @@ class SessionMergerPlugin(BasePlugin):
             pass
 
     async def _on_session_deleted(self, event):
-        try:
-            from .session_mirror import invalidate_mirror
-            _p = getattr(event, "payload", None) or {}
-            invalidate_mirror(getattr(self.ctx, "session_mgr", None), _p.get("session"))
-        except Exception:
-            pass
-        """框架会话被删除：丢弃该会话的累计摘要与暂存。"""
+        """框架会话被删除：丢弃该会话的累计摘要与暂存。
+
+        自己 delete+重建（hard_write_through=false）触发的 session_deleted
+        按指纹忽略一次；真实外部删除照常清理。
+        """
         payload = getattr(event, "payload", None) or {}
         sid = payload.get("session")
+        sm = getattr(self.ctx, "session_mgr", None)
+        try:
+            from .session_mirror import consume_own_delete, invalidate_mirror
+            invalidate_mirror(sm, sid)
+            if sid and consume_own_delete(sm, sid, payload.get("old_memory")):
+                return
+        except Exception:
+            pass
         if sid:
             self._forget_session_state(sid)
 

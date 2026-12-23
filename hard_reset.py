@@ -164,6 +164,11 @@ def hard_reset_session(
             if write_through:
                 session_mgr.write_memory(sid, to_write)
             else:
+                try:
+                    from .session_mirror import record_own_delete
+                    record_own_delete(session_mgr, sid, safe_fetch_memory(session_mgr, sid) or [])
+                except Exception:
+                    pass
                 session_mgr.delete_session(sid)
                 session_mgr.get_session_info(sid)
                 session_mgr.write_memory(sid, to_write)

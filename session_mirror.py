@@ -25,7 +25,9 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import hashlib
 import inspect
+import json
 import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -475,6 +477,7 @@ async def _flush_hard_reset(
     new_chunks = _apply_hard_reset_transform(chunks, keep_turns, summary_chunk)
     if new_chunks is None:
         new_chunks = chunks
+    record_own_delete(sm, sid, chunks)
     res = sm.delete_session(sid)
     if inspect.isawaitable(res):
         await res
@@ -522,3 +525,124 @@ async def flush_deferred(sm, defer: Optional[list], logger=None) -> int:
             if logger:
                 logger.exception("[MERGER] 延迟写冲刷失败 op=%s: %s", op[0], e)
     return n
+
+
+# ── 自删事件保护（hard_write_through=false 的 delete+重建）────────────────
+
+_OWN_DELETES_ATTR = "_ksm_own_deletes"
+
+
+def _fp_chunks(chunks) -> str:
+    """对 chunk 列表做稳定指纹（忽略 _extra 等元数据）。"""
+    h = hashlib.sha1()
+    flat = []
+    for c in (chunks or []):
+        if isinstance(c, (list, tuple)):
+            flat.extend(c)
+        elif isinstance(c, dict):
+            flat.append(c)
+    for m in flat:
+        if not isinstance(m, dict):
+            continue
+        role = str(m.get("role") or "")
+        content = m.get("content")
+        if isinstance(content, str):
+            text = content
+        else:
+            try:
+                text = json.dumps(content, ensure_ascii=False, sort_keys=True, default=str)
+            except Exception:
+                text = str(content)
+        h.update(role.encode("utf-8", "replace"))
+        h.update(b"\x1f")
+        h.update(text[:600].encode("utf-8", "replace"))
+        tcs = m.get("tool_calls")
+        if tcs:
+            try:
+                h.update(b"\x1d")
+                h.update(json.dumps(tcs, ensure_ascii=False, sort_keys=True, default=str)[:600].encode("utf-8", "replace"))
+            except Exception:
+                pass
+        h.update(b"\x1e")
+    return h.hexdigest()
+
+
+def _own_bucket(sm) -> dict:
+    if sm is None:
+        return {}
+    bucket = getattr(sm, _OWN_DELETES_ATTR, None)
+    if not isinstance(bucket, dict):
+        bucket = {}
+        try:
+            setattr(sm, _OWN_DELETES_ATTR, bucket)
+        except Exception:
+            return {}
+    return bucket
+
+
+def _valid_ts(ts) -> bool:
+    return isinstance(ts, (int, float)) and not isinstance(ts, bool)
+
+
+def record_own_delete(sm, sid: str, chunks, ttl: float = 60.0) -> None:
+    """delete+重建前记录旧记忆指纹，供 session_deleted 事件消费。"""
+    try:
+        sid = str(sid or "")
+        if not sid:
+            return
+        bucket = _own_bucket(sm)
+        if bucket is None:
+            return
+        now = time.monotonic()
+        # 顺带清理所有过期/畸形条目
+        for k in list(bucket):
+            lst = bucket.get(k) or []
+            if not isinstance(lst, list):
+                bucket.pop(k, None)
+                continue
+            lst = [e for e in lst if isinstance(e, (list, tuple)) and len(e) >= 2
+                   and _valid_ts(e[1]) and now - float(e[1]) < ttl]
+            if lst:
+                bucket[k] = [list(e) for e in lst]
+            else:
+                bucket.pop(k, None)
+        lst = bucket.setdefault(sid, [])
+        lst.append([_fp_chunks(chunks), now])
+        bucket[sid] = lst[-8:]
+    except Exception:
+        pass
+
+
+def consume_own_delete(sm, sid: str, old_memory, ttl: float = 60.0) -> bool:
+    """若 old_memory 匹配近期自删记录则消费一条并返回 True（忽略该事件）。"""
+    try:
+        sid = str(sid or "")
+        if not sid:
+            return False
+        bucket = _own_bucket(sm)
+        if bucket is None:
+            return False
+        lst = bucket.get(sid)
+        if not isinstance(lst, list) or not lst:
+            bucket.pop(sid, None)
+            return False
+        now = time.monotonic()
+        clean = [list(e) for e in lst if isinstance(e, (list, tuple)) and len(e) >= 2
+                 and _valid_ts(e[1]) and now - float(e[1]) < ttl]
+        if not clean:
+            bucket.pop(sid, None)
+            return False
+        fp = _fp_chunks(old_memory)
+        for i, e in enumerate(clean):
+            if e[0] == fp:
+                clean.pop(i)
+                if clean:
+                    bucket[sid] = clean
+                else:
+                    bucket.pop(sid, None)
+                return True
+        # 指纹不匹配：视为真实外部删除，清掉该 sid 的全部记录
+        bucket.pop(sid, None)
+        return False
+    except Exception:
+        return False

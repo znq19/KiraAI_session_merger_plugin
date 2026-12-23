@@ -225,10 +225,10 @@ class CumulativeSummaryStore:
                     return int((e or {}).get("updated_at") or 0)
                 except Exception:
                     return 0
-            items = list(self._data.items())
-            items.reverse()
-            items.sort(key=lambda kv: _ts(kv[1]), reverse=True)
-            self._data = dict(items[:500])
+            # 稳定升序 + 取尾部：文件顺序与内存顺序同为「旧→新」，
+            # 同秒并列时按插入先后保留最新者，且 save→reload 后不反转。
+            items = sorted(self._data.items(), key=lambda kv: _ts(kv[1]))
+            self._data = dict(items[-500:])
         try:
             self._path.parent.mkdir(parents=True, exist_ok=True)
             tmp = self._path.with_suffix(".tmp")

@@ -392,7 +392,7 @@ A：会删除旧记录。但摘要保留了关键信息。担心的话先用 sof
 - **🟠 三轮审计补充**：① 修复既有 hard+async 摘要丢失：async hard 重开已剥头时写回期望头改为 `""`（原来拿重开前旧头当期望头必失败），且写回失败重对齐路径 `_resolve_base(preserve_store=True)` 不会因镜像刚 invalidate 读不到内容而 `pop` 掉累计 store；② `flush_deferred` 改为逐条出队，取消时未处理项保留可重放；③ `_reset_gen` 超 1024 条清理无在飞任务/未持锁旧条目；④ compat 目录扫描空 `plugin_dir` 不退化扫 CWD。
 - **🟡 其他**：`_preheat_pending` 增加谱系号（重开/清空后旧预热结果被拒绝）；`session_send` 工具描述改为改工具实例属性（3.5.x `to_list()` 每次新建 dict，旧写法是空操作）；`on_step_result_continuous_compress` 先判 enabled 再刷新镜像；`run_all.sh` 不再用 `| tail -1` 吞退出码，失败会真实非零退出。
 - **复审补充修复**：组队列增加 TTL sweeper（批次未走到 `update_memory` / 异常中断时过期锁自动释放并续跑队列，不再永久滞留），`update_memory` 失败也释放组锁；`_harvest_for_group_sync` 中 immediate 现场生成成功的成员从 `missing` 剔除（不再重复 async 补写/叠加摘要）；async 模式重开后收割预热摘要改用重开前谱系校验（预热结果不再被谱系递增误拒）；`SessionMirror.refresh_sids` 不再把整表时间戳置新（避免被 invalidate 的会话在 TTL 内出现镜像空洞）；修正 native media ref 日志参数顺序。
-- **测试**：新增 `tests/test_audit_2_9_5.py`（47 项：组队列真加载/自动重放/sweeper/terminate 复原、原子硬重开、增量镜像、subagent 过滤、计数口径、头校验、谱系拒绝/expected_gen、immediate missing 去重、镜像对账、anchor 模板安全、compat 目录扫描、written_at/require_expired 防误放、hard+async 旧摘要保活、flush 取消安全）；3.5.2 全量 10 套件通过，2.34.8 9 套件通过（新套件 3.x 专属 SKIP）。
+- **测试**：新增 `tests/test_audit_2_9_5.py`（49 项：组队列真加载/自动重放/sweeper/terminate 复原、原子硬重开、增量镜像、subagent 过滤、计数口径、头校验、谱系拒绝/expected_gen、immediate missing 去重、镜像对账、anchor 模板安全、compat 目录扫描、written_at/require_expired 防误放、hard+async 旧摘要保活、flush 取消安全）；3.5.2 全量 10 套件通过，2.34.8 9 套件通过（新套件 3.x 专属 SKIP）。
 
 ### 2.9.4
 

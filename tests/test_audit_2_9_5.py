@@ -614,6 +614,15 @@ async def main():
 
     print("=" * 60)
     failed = [r for r in RESULTS if not r[1]]
+    # ── KSM 自删指纹保护（hard_write_through=false）──
+    _sm_fp = sm_mod
+    sid_own = "qq:gm:970099"
+    old_chunks = [[{"role": "user", "content": "OLD-KSM"}]]
+    _sm_fp.record_own_delete(sm, sid_own, old_chunks)
+    check("自删指纹命中一次", _sm_fp.consume_own_delete(sm, sid_own, old_chunks) is True)
+    check("自删指纹只消费一次", _sm_fp.consume_own_delete(sm, sid_own, old_chunks) is False)
+
+
     print(f"TOTAL {len(RESULTS) - len(failed)}/{len(RESULTS)} passed")
     return 1 if failed else 0
 
