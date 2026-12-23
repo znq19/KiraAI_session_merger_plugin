@@ -2,7 +2,7 @@
 
 [![Ask DeepWiki](https://deepwiki.com/badge.svg)](https://deepwiki.com/znq19/KiraAI_session_merger_plugin)
 
-**版本 2.9.4** · 适用于 KiraAI `core >= 2.29.6`（含 v2.34.2、3.0 全系列）
+**版本 2.9.5** · 适用于 KiraAI `core >= 2.29.6`（含 v2.34.2、3.0 全系列）
 
 > 装上它，你的 AI 在哪个群、哪个私聊都是**同一个人**——记得跨会话的经历，分得清"现在在跟谁说话"。
 >
@@ -374,6 +374,17 @@ A：会删除旧记录。但摘要保留了关键信息。担心的话先用 sof
 
 <details>
 <summary><strong>更新日志 Changelog</strong></summary>
+
+### 2.9.5
+
+- **🔴 组队列真正接线（此前是死代码）**：`_build_components` 从未实例化 `GroupAgentQueue`，`_wrap_update_memory` 也从未被调用 → `enable_group_agent_queue=true`（默认）的「合并组单窗口 / 组内排队」完全未生效。现已在 `initialize` 中实例化并按开关 wrap `update_memory`，落盘后释放组锁并自动重放排队批次。
+- **🔴 硬重开延迟写不再丢新回合**：3.0 下 hard reset 入队时只记参数，`flush_deferred` 冲刷时重读最新记忆再应用「留 keep 轮 + 融合摘要」；超时僵尸线程的迟到写也不会用旧快照覆盖期间 append 的回合。
+- **🔴 线程区不再改 `req`**：`_build_apply_result` 只读合并并返回数据，事件循环在 `await` 成功后才把结果写进 `req.messages` / 系统提示；`to_thread` 超时后线程继续跑也不会污染正在发送的请求。
+- **🔴 摘要头部安全写回**：`_write_summary_head_safe` 改用 `sm_transform_chunks` 在框架 `_write_lock` 内完成「读→头部校验→写」（3.5.x），`_write_summary_to_memory` 的 `check_head=False` 改为校验头部（不再覆盖 ADS/其它写者刚写的新摘要）。
+- **🔴 无摘要硬重开修复**：`_estimate_group_tokens` / `_should_compress_continuously` 统一复用 `count_messages_tokens`（dict 消息也计 reasoning_content / list-text / tool_calls JSON），预检与真实合并口径一致；sync 未生成出摘要的成员（immediate 超时 / append 未就绪）一律补写 async 摘要，不再静默丢历史；`_summarize_members` 超时改为收集已完成成员的部分结果。
+- **🟠 3.5.x 适配**：`SessionMirror` 改为增量刷新（先拉元数据 `include_content=False` + 轻量计数，只对 updated_at/chunk 数变化的会话读 content，通常每轮 1 个）；过滤 `kind != "im"` 的会话（排除 `subagent:dm:*`），`GroupResolver` 同样拒绝 `subagent`  adapter；`_mirror_req_mismatch` 两侧都忽略 SUMMARY_MARKER（不再每次请求都判不一致强制刷新）。
+- **🟡 其他**：`_preheat_pending` 增加谱系号（重开/清空后旧预热结果被拒绝）；`session_send` 工具描述改为改工具实例属性（3.5.x `to_list()` 每次新建 dict，旧写法是空操作）；`on_step_result_continuous_compress` 先判 enabled 再刷新镜像；`run_all.sh` 不再用 `| tail -1` 吞退出码，失败会真实非零退出。
+- **测试**：新增 `tests/test_audit_2_9_5.py`（23 项：组队列真加载/自动重放、原子硬重开、增量镜像、subagent 过滤、计数口径、头校验、谱系拒绝、镜像对账）；3.5.2 全量 10 套件通过，2.34.8 9 套件通过（新套件 3.x 专属 SKIP）。
 
 ### 2.9.4
 

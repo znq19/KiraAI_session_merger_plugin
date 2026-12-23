@@ -76,6 +76,9 @@ class GroupResolver:
         if sid in self.exclude_sessions:
             return False
         meta = self.parse_sid(sid)
+        # 3.5.x subagent 会话（subagent:dm:sess_*）是子代理内部对话，不是 IM 记忆
+        if meta["adapter"] == "subagent":
+            return False
         if not self._adapter_allowed(meta["adapter"]):
             return False
         st = meta["session_type"]

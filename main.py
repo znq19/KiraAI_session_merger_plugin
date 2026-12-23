@@ -65,6 +65,7 @@ from .group_resolver import GroupResolver
 from .history_tool import HistoryToolService
 from .merge_engine import MergeEngine
 from .observe_pool import ObservePool
+from .summarizer import SUMMARY_MARKER
 from .timeline import TimelineBuilder
 
 
@@ -746,10 +747,23 @@ class SessionMergerPlugin(BasePlugin):
             locate_cfg=self.locate_cfg,
         )
 
+        # 合并组单一 Agent 队列（组内串行）：之前只声明了字段但从未实例化，
+        # 导致 enable_group_agent_queue 形同虚设。这里真正接上。
+        self.group_queue = GroupAgentQueue(
+            enabled=self.enable_group_agent_queue,
+            lock_ttl_sec=self.group_agent_lock_ttl_sec,
+            settle_sec=self.group_agent_settle_sec,
+            max_queue_per_group=self.group_agent_max_queue,
+            logger=logger,
+        )
+
     async def initialize(self):
         self.data_dir = self.ctx.get_plugin_data_dir()
         self._load_cfg()
         self._build_components()
+        if self.enabled and self.enable_group_agent_queue and self.group_queue is not None:
+            # 落盘后释放组锁 + 调度队列（必须在 update_memory 真实完成后执行）
+            self._wrap_update_memory()
         if getattr(self, "_settle_needs_migration", False):
             self._migrate_settle_config()
 
@@ -1037,24 +1051,36 @@ class SessionMergerPlugin(BasePlugin):
         except Exception:
             pass
         try:
-            for td in tool_mgr.tool_set.to_list():
-                fn = td.get("function") or {}
-                if fn.get("name") == "session_send":
-                    fn["description"] = (
-                        "【合并模式·跨会话请求】切换到目标会话，带着合并上文继续执行。"
-                        "仅当 target ≠ 当前会话时使用；当前会话请直接输出 xml。"
-                        "用户说「去群里/去私聊/到某会话聊」或任务应在另一会话完成时，应主动调用。"
-                        f"{target_examples}。"
-                        "成功后任务交给目标会话；不要在源会话替目标执行业务工具；"
-                        "同一目标短时间勿重复调用。"
-                    )
-                    props = (fn.get("parameters") or {}).get("properties") or {}
-                    if "description" in props:
-                        props["description"]["description"] = (
-                            "跨会话请求说明：将在目标会话执行的任务（写清做什么即可）。"
-                        )
-
-                    break
+            desc_text = (
+                "【合并模式·跨会话请求】切换到目标会话，带着合并上文继续执行。"
+                "仅当 target ≠ 当前会话时使用；当前会话请直接输出 xml。"
+                "用户说「去群里/去私聊/到某会话聊」或任务应在另一会话完成时，应主动调用。"
+                f"{target_examples}。"
+                "成功后任务交给目标会话；不要在源会话替目标执行业务工具；"
+                "同一目标短时间勿重复调用。"
+            )
+            params_desc = "跨会话请求说明：将在目标会话执行的任务（写清做什么即可）。"
+            mutated = False
+            # 3.5.x 起 tool_set.to_list() 每次由 tool.get_schema() 现生成 dict，
+            # 改临时 dict 是空操作 → 直接改工具实例上的 description/parameters。
+            if ss_tool is not None and hasattr(ss_tool, "description"):
+                ss_tool.description = desc_text
+                params = getattr(ss_tool, "parameters", None)
+                if isinstance(params, dict):
+                    props = params.get("properties") or {}
+                    if isinstance(props, dict) and isinstance(props.get("description"), dict):
+                        props["description"]["description"] = params_desc
+                mutated = True
+            if not mutated:
+                # 旧框架兼容：to_list() 返回持久 dict
+                for td in tool_mgr.tool_set.to_list():
+                    fn = td.get("function") or {}
+                    if fn.get("name") == "session_send":
+                        fn["description"] = desc_text
+                        props = (fn.get("parameters") or {}).get("properties") or {}
+                        if isinstance(props.get("description"), dict):
+                            props["description"]["description"] = params_desc
+                        break
         except Exception:
             pass
 
@@ -1984,6 +2010,19 @@ class SessionMergerPlugin(BasePlugin):
         if not sid:
             return
 
+        data = (peek_mirror(sm) or {}).get(sid) or {}
+        memory = data.get("memory") or []
+        if self._mirror_req_mismatch(memory, req.messages or []):
+            # 只刷新当前会话，不把全部会话内容重新拉一遍
+            await refresh_mirror_sid(sm, sid)
+
+    @staticmethod
+    def _mirror_req_mismatch(memory, req_messages) -> bool:
+        """镜像记忆 vs 请求 messages 是否不一致（请求级摘要注入两侧都忽略）。
+
+        修复：旧实现只从 req 侧跳过 SUMMARY_MARKER，mirror 侧不跳过 →
+        只要记忆头部有摘要（ADS/KSM/reboot 都会写），每次请求都判不一致并强制刷新。
+        """
         def _fp(m):
             if isinstance(m, dict):
                 role, c = m.get("role", ""), m.get("content", "")
@@ -1992,17 +2031,19 @@ class SessionMergerPlugin(BasePlugin):
             text = c if isinstance(c, str) else str(c)
             return (role, text[:200])
 
-        data = (peek_mirror(sm) or {}).get(sid) or {}
-        mirror_flat = [m for c in (data.get("memory") or []) for m in c]
-        req_flat = []
-        for m in (req.messages or []):
-            c = getattr(m, "content", "")
-            if isinstance(c, str) and c.startswith(SUMMARY_MARKER):
-                continue
-            req_flat.append(m)
-        if [_fp(m) for m in mirror_flat] != [_fp(m) for m in req_flat]:
-            # 只刷新当前会话，不把全部会话内容重新拉一遍
-            await refresh_mirror_sid(sm, sid)
+        def _is_summary(m):
+            if isinstance(m, dict):
+                c = m.get("content", "")
+            else:
+                c = getattr(m, "content", "")
+            return isinstance(c, str) and c.startswith(SUMMARY_MARKER)
+
+        mirror_flat = [
+            m for c in (memory or []) for m in c
+            if not _is_summary(m)
+        ]
+        req_flat = [m for m in (req_messages or []) if not _is_summary(m)]
+        return [_fp(m) for m in mirror_flat] != [_fp(m) for m in req_flat]
 
     @on.llm_request(priority=Priority.LOW)
     async def on_llm_request(self, event: KiraMessageBatchEvent, req: LLMRequest, *_):
@@ -2288,13 +2329,13 @@ class SessionMergerPlugin(BasePlugin):
     @on.step_result(priority=Priority.LOW)
     async def on_step_result_continuous_compress(self, event, *_):
         """每次回复后检查是否需要继续后台压缩（阈值触发）。"""
+        if not self.enabled or not self.engine:
+            return
         from .session_mirror import refresh_mirror
         try:
             await refresh_mirror(getattr(self.ctx, "session_mgr", None))
         except Exception:
             pass
-        if not self.enabled or not self.engine:
-            return
         try:
             sid = getattr(event, "sid", None) or getattr(
                 getattr(event, "session", None), "sid", None

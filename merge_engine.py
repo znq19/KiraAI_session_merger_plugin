@@ -18,7 +18,8 @@ from .hard_reset import (
 )
 from .memory_access import pick_member_sids
 from .session_mirror import (
-    flush_deferred, refresh_mirror, sm_read_chunks, sm_write_chunks,
+    flush_deferred, refresh_mirror, sm_read_chunks, sm_transform_chunks,
+    sm_write_chunks,
 )
 from .observe_pool import ObservePool
 from .reset_policy import (
@@ -187,10 +188,12 @@ class MergeEngine:
         if self.concat_overflow_strategy not in ("self_compress", "truncate_fifo", "none"):
             self.concat_overflow_strategy = "self_compress"
         # per-group 重开锁：手动命令与自动 hard 重开互斥（threading.Lock，
-        # 因为自动重开发生在 to_thread 的 _apply_sync 里）
+        # 因为自动重开发生在 to_thread 的 _build_apply_result 里）
         self._reset_locks: Dict[str, threading.Lock] = {}
         # 上次重开后视图仍超预算标记：驱动下次重开降级 keep（比旧时间窗可靠）
         self._still_over: Dict[str, bool] = {}
+        # 重开谱系：每个 sid 每次硬重开/清空 +1，防止旧预热/后台结果污染新状态
+        self._reset_gen: Dict[str, int] = {}
         # async 补写任务：sid -> Task
         self._summary_tasks: dict = {}
         # 预热结果消费方之一：手动压缩重开命令是否启用（另一方是 hard 自动重开）
@@ -504,6 +507,9 @@ class MergeEngine:
                         )
                     if out_info is not None:
                         out_info["hard_reset_sids"] = list(reset_members)
+                    # 谱系 +1：让旧预热/后台结果在下一次收割时被拒绝
+                    for _s in reset_members:
+                        self._reset_gen[_s] = self._reset_gen.get(_s, 0) + 1
                     # 线程内同步累计摘要存储：即使调用方超时（to_thread 不可取消），
                     # 磁盘与 store 也保持一致（无摘要的成员清掉旧条目）
                     if summary_texts is not None:
@@ -605,22 +611,26 @@ class MergeEngine:
             return msg.get("role")
         return getattr(msg, "role", None)
 
-    def _apply_sync(
+    def _build_apply_result(
         self,
         event,
-        req: LLMRequest,
+        req_messages: List,
         summary_chunks: Optional[dict] = None,
         out_info: Optional[dict] = None,
         summary_texts: Optional[dict] = None,
         defer_q: Optional[list] = None,
-    ) -> bool:
-        # 3.0 下线程区不能 await：写操作入延迟队列，由异步方冲刷
+    ) -> Optional[dict]:
+        """线程区：只读合并视图并产出「待应用到 req」的纯数据，**不触碰 req**。
+
+        超时后线程仍会跑完，但因为没有改 req，不会污染正在执行的请求；
+        调用方在事件循环里成功 await 后才把结果应用到 req。
+        """
         if defer_q is None:
             defer_q = []
         t0 = time.perf_counter()
         sid = getattr(event, "sid", None) or ""
         if not sid or not self.should_merge(sid):
-            return False
+            return None
 
         merged = self.build_merged_history(
             sid,
@@ -631,15 +641,14 @@ class MergeEngine:
         )
 
         # 保留高优先级插件注入的请求级摘要（ADS/reboot 的 marker 头）。
-        # 本函数会 clear() 整个 messages，不保留的话 ADS 的截断摘要桥会被直接丢掉。
         preserved = []
-        for m in list(req.messages or []):
+        for m in list(req_messages or []):
             c = getattr(m, "content", None)
             if isinstance(c, str) and c.startswith(SUMMARY_MARKER):
                 preserved.append(m)
 
         systems = []
-        for m in list(req.messages or []):
+        for m in list(req_messages or []):
             if self._role_of(m) == "system":
                 if isinstance(m, OpenAIMessage):
                     systems.append(m)
@@ -650,6 +659,22 @@ class MergeEngine:
                         pass
                 else:
                     systems.append(m)
+
+        return {
+            "sid": sid,
+            "t0": t0,
+            "merged": list(merged),
+            "preserved": preserved,
+            "systems": systems,
+        }
+
+    def _apply_result_to_request(self, req: LLMRequest, event, result: dict) -> bool:
+        """事件循环区：把线程区产出的合并结果应用到 req（含原生媒体预检/锚点提示）。"""
+        sid = result.get("sid", "")
+        t0 = result.get("t0", time.perf_counter())
+        merged = result.get("merged") or []
+        preserved = result.get("preserved") or []
+        systems = result.get("systems") or []
 
         req.messages.clear()
         req.messages.extend(list(systems) + list(merged))
@@ -691,7 +716,7 @@ class MergeEngine:
         if native_total > 0 and self.logger:
             self.logger.info(
                 "[MERGER] native media refs: total=%d stale=%d replaced sid=%s",
-                native_total, native_stale, sid,
+                sid, native_total, native_stale,
             )
 
         inject_window_anchor(
@@ -783,16 +808,8 @@ class MergeEngine:
                 return True
         if self.merge_trigger_mode in ("tokens", "either"):
             flat = safe_fetch_memory(self.session_mgr, sid) or []
-            cpt = max(0.1, float(self.chars_per_token or 2.0))
-            total = 0
-            for m in flat:
-                content = m.get("content")
-                if isinstance(content, str) and content:
-                    total += int(len(content) / cpt) + 1
-                total += 4
-                tcs = m.get("tool_calls")
-                if tcs:
-                    total += int(len(str(tcs)) / cpt) + 1
+            # 与 build_merged_history 使用同一计数口径（含 reasoning/list/tool_calls）
+            total = count_messages_tokens(flat, self.chars_per_token)
             if self.merge_token_limit > 0 and total >= self.merge_token_limit * self.preheat_ratio:
                 return True
         return False
@@ -819,11 +836,12 @@ class MergeEngine:
             async with self._preheat_sem:
                 if self.session_mgr is None:
                     return
+                captured_gen = self._reset_gen.get(sid, 0)
                 # 双世代：本任务是异步入口，按镜像契约先预热再读
                 # （3.0 读 SessionMirror；2.x 直通 no-op）。
                 # 否则后台/预热路径会读到空或过期镜像 ⇒ dropped=空 ⇒ 摘要永远不生成。
                 from .session_mirror import refresh_mirror
-                await refresh_mirror(self.session_mgr, force=True)
+                await refresh_mirror(self.session_mgr, force=True, sids=[sid])
                 parts = read_reset_parts(self.session_mgr, sid, self.merge_keep_turns)
                 head_text = parts.get("head_text", "")
                 dropped = parts.get("dropped", [])
@@ -876,6 +894,12 @@ class MergeEngine:
                 )
                 if not delta:
                     return
+                if self._reset_gen.get(sid, 0) != captured_gen:
+                    if self.enable_summary_logging and self.logger:
+                        self.logger.info(
+                            "[摘要调试] [持续压缩] %s 谱系已变更，丢弃旧结果", sid
+                        )
+                    return
 
                 delta = delta.strip()
                 parts_list = list(prev_parts) if is_incremental else []
@@ -906,6 +930,12 @@ class MergeEngine:
                         elif self.concat_overflow_strategy == "self_compress":
                             self._schedule_self_compress(sid)
 
+                if self._reset_gen.get(sid, 0) != captured_gen:
+                    if self.enable_summary_logging and self.logger:
+                        self.logger.info(
+                            "[摘要调试] [持续压缩] %s 谱系已变更，不写入 pending", sid
+                        )
+                    return
                 self._preheat_pending[sid] = {
                     "fp": fp,
                     "final": final,
@@ -914,6 +944,7 @@ class MergeEngine:
                     "anchor": covered_anchor(dropped),
                     "parts": parts_list,
                     "background_tries": 0,
+                    "gen": captured_gen,
                 }
 
                 if self.continuous_merge_strategy == "append_then_merge" and len(parts_list) > 1:
@@ -1000,54 +1031,36 @@ class MergeEngine:
     async def _write_summary_head_safe(
         self, sid: str, expected_head: str, final: str, *, check_head: bool = True
     ):
-        """等框架写锁 → 重读 → 头部校验 → 写回。返回 (applied, head_now)。
+        """在框架写锁内「读 → 头部校验 → 写回」。返回 (applied, head_now)。
 
-        关键：读发生在等锁之后，框架刚 append 的回合会被包含进来，
-        不会被「读旧快照 → 等锁 → 写旧快照」覆盖。
-        写回时 wait=False，避免二次等锁导致同样的旧快照问题。
+        3.5.x 起用 sm_transform_chunks 在框架 _write_lock 内一次完成读-改-写，
+        框架 update_memory 追加的新回合不会被旧快照覆盖；旧版/2.x 走兼容路径。
         """
         sm = self.session_mgr
         if not final or not sm:
             return False, ""
 
-        def _fuse(chunks, head_now):
-            summary_msg = build_summary_chunk(final)[0]
-            if chunks and is_summary_chunk(chunks[0]):
-                chunks[0] = [summary_msg] + list(chunks[0][1:])
-            elif chunks:
-                chunks[0] = [summary_msg] + list(chunks[0])
-            else:
-                chunks = [[summary_msg]]
-            return chunks, head_now
-
-        # 2.x：read-modify-write 全同步，段内零 await（事件循环无法插入 update_memory）
-        if hasattr(sm, "read_memory") and hasattr(sm, "write_memory"):
-            chunks = [list(c) for c in (sm.read_memory(sid) or [])]
+        def _transform(chunks):
             head_now = ""
             if chunks and is_summary_chunk(chunks[0]):
                 head_now = extract_summary_text(
                     str(chunks[0][0].get("content", "") or "")
                 )
             if check_head and (head_now or "").strip() != (expected_head or "").strip():
-                return False, head_now
-            chunks, _ = _fuse(chunks, head_now)
-            sm.write_memory(sid, chunks)
-            return True, head_now
+                return None, (False, head_now)
+            summary_msg = build_summary_chunk(final)[0]
+            if chunks and is_summary_chunk(chunks[0]):
+                new_chunks = [[summary_msg] + list(chunks[0][1:])] + [list(c) for c in chunks[1:]]
+            elif chunks:
+                new_chunks = [[summary_msg] + list(chunks[0])] + [list(c) for c in chunks[1:]]
+            else:
+                new_chunks = [[summary_msg]]
+            # 摘要文本未变化：不写盘
+            if new_chunks == chunks:
+                return None, (True, head_now)
+            return new_chunks, (True, head_now)
 
-        from .session_mirror import wait_framework_write_lock
-
-        await wait_framework_write_lock(sm)
-        chunks = await sm_read_chunks(sm, sid)
-        head_now = ""
-        if chunks and is_summary_chunk(chunks[0]):
-            head_now = extract_summary_text(
-                str(chunks[0][0].get("content", "") or "")
-            )
-        if check_head and (head_now or "").strip() != (expected_head or "").strip():
-            return False, head_now
-        chunks, _ = _fuse(chunks, head_now)
-        await sm_write_chunks(sm, sid, chunks, wait=False)
-        return True, head_now
+        return await sm_transform_chunks(sm, sid, _transform)
 
     async def _replace_summary_in_memory(self, sid, old_final, new_final, group_id):
         """如果框架记忆头部仍是 old_final，则替换为 new_final。"""
@@ -1264,6 +1277,8 @@ class MergeEngine:
         pending = self._preheat_pending.get(sid)
         if not pending:
             return None, None
+        if pending.get("gen") is not None and pending.get("gen") != self._reset_gen.get(sid, 0):
+            return None, None
         final = pending.get("final")
         if not final:
             return None, None
@@ -1344,8 +1359,10 @@ class MergeEngine:
             return
         try:
             async with self._async_reset_lock(group_id):
+                # 硬重开（async 模式）已剥掉旧摘要头，此处期望头部为空；
+                # 若期间被其它写者（ADS/reboot/另一轮）写入摘要头则拒绝覆盖。
                 applied, _head_now = await self._write_summary_head_safe(
-                    sid, "", final, check_head=False
+                    sid, "", final, check_head=True
                 )
             if not applied:
                 return
@@ -1367,21 +1384,15 @@ class MergeEngine:
         from .memory_access import safe_fetch_memory
 
         total = 0
-        cpt = max(0.1, float(self.chars_per_token or 2.0))
         per_sid = max(self.max_merged_chunks, 1)
         for sid in members:
             try:
                 flat = safe_fetch_memory(self.session_mgr, sid, max_chunks=per_sid)
             except Exception:
                 continue
-            for m in flat:
-                content = m.get("content")
-                if isinstance(content, str) and content:
-                    total += int(len(content) / cpt) + 1
-                total += 4
-                tcs = m.get("tool_calls")
-                if tcs:
-                    total += int(len(str(tcs)) / cpt) + 1
+            # 与真实合并视图同一口径（含 reasoning/list/tool_calls），
+            # 避免「预检不超限、apply 却超限」导致无摘要硬重开。
+            total += count_messages_tokens(flat, self.chars_per_token)
         return total
 
     def precheck_hard_reset(self, current_sid: str) -> Optional[dict]:
@@ -1575,18 +1586,29 @@ class MergeEngine:
 
         sids = list(dropped_map.keys())
         finals: dict = {}
-        try:
-            results = await asyncio.wait_for(
-                asyncio.gather(*[_one(s) for s in sids], return_exceptions=True),
-                timeout=max(1.0, self.summarize_timeout_sec + 2.0),
+        if not sids:
+            return finals
+        tasks = {sid: asyncio.create_task(_one(sid)) for sid in sids}
+        done, pending = await asyncio.wait(
+            list(tasks.values()),
+            timeout=max(1.0, self.summarize_timeout_sec + 2.0),
+        )
+        for sid, t in tasks.items():
+            if t in done and not t.cancelled():
+                try:
+                    r = t.result()
+                except Exception:
+                    r = None
+                if isinstance(r, str) and r:
+                    finals[sid] = r
+        for t in pending:
+            t.cancel()
+        if pending and self.logger:
+            self.logger.warning(
+                "[MERGER summary] gather timeout, %d/%d members unfinished",
+                len(pending),
+                len(sids),
             )
-        except asyncio.TimeoutError:
-            if self.logger:
-                self.logger.warning("[MERGER summary] gather timeout, skip new summaries")
-            results = []
-        for sid, r in zip(sids, results):
-            if isinstance(r, str) and r:
-                finals[sid] = r
         return finals
 
     def _schedule_async_summaries(
@@ -1695,6 +1717,7 @@ class MergeEngine:
                 pass
         self._preheat_pending.pop(sid, None)
         self._pending_replace.pop(sid, None)
+        self._reset_gen[sid] = self._reset_gen.get(sid, 0) + 1
         for tasks in (self._summary_tasks, self._preheat_tasks, self._background_merge_tasks):
             t = tasks.pop(sid, None)
             if t is not None and not t.done():
@@ -1743,7 +1766,7 @@ class MergeEngine:
             s: build_summary_chunk(t) for s, t in finals.items() if t
         }
 
-        # per-group 锁：与自动 hard 重开互斥（自动发生在 to_thread 的 _apply_sync 里）
+        # per-group 锁：与自动 hard 重开互斥（自动发生在 to_thread 的 _build_apply_result 里）
         # 事件循环侧经 _async_reset_lock 获取；N×全量落盘整体挪到线程
         defer_q: list = []
         async with self._async_reset_lock(group_id):
@@ -1765,6 +1788,11 @@ class MergeEngine:
 
         # 累计摘要落盘（无摘要的成员清掉旧条目，防止旧摘要污染）
         self._update_store_after_reset(members, finals)
+        # 谱系 +1：手动硬重开后旧预热结果全部失效
+        for _s in members:
+            self._reset_gen[_s] = self._reset_gen.get(_s, 0) + 1
+        for _s in members:
+            self._preheat_pending.pop(_s, None)
 
         # 未覆盖部分走 async 补写（避免手动命令也阻塞 LLM）：
         # - missing（append 策略未就绪）→ 全量 dropped 补写
@@ -1861,11 +1889,18 @@ class MergeEngine:
 
         out_info: dict = {}
         defer_q: list = []
+        req_snapshot = list(req.messages or [])
         _task = asyncio.ensure_future(asyncio.to_thread(
-            self._apply_sync, event, req, summary_chunks, out_info, sync_finals, defer_q
+            self._build_apply_result,
+            event,
+            req_snapshot,
+            summary_chunks,
+            out_info,
+            sync_finals,
+            defer_q,
         ))
         try:
-            ok = await asyncio.wait_for(asyncio.shield(_task), timeout=self._merge_timeout())
+            result = await asyncio.wait_for(asyncio.shield(_task), timeout=self._merge_timeout())
             await flush_deferred(self.session_mgr, defer_q, logger=self.logger)
         except asyncio.TimeoutError:
             if self.logger:
@@ -1874,7 +1909,8 @@ class MergeEngine:
                     self._merge_timeout(),
                     self.merge_reset_mode,
                 )
-            # to_thread 不可取消：线程仍在跑，迟到的延迟写由完成回调兜底冲刷
+            # to_thread 不可取消：线程仍在跑，但它只产出数据不改 req；
+            # 迟到的延迟写由完成回调兜底冲刷（flush 时重读最新记忆再应用变换）。
             def _flush_late(_t, _q=defer_q):
                 if _q:
                     try:
@@ -1887,6 +1923,12 @@ class MergeEngine:
         except Exception:
             if self.logger:
                 self.logger.exception("[MERGER] apply failed, skip merge")
+            return False
+
+        if result is None:
+            return False
+        ok = self._apply_result_to_request(req, event, result)
+        if not ok:
             return False
 
         reset_sids = set(out_info.get("hard_reset_sids") or [])
@@ -1937,10 +1979,14 @@ class MergeEngine:
                         self.logger.info("[摘要调试] 收割后补写 delta: %s", list(delta_schedule.keys()))
                     self._schedule_async_summaries(delta_schedule, async_group_id, delta_heads)
 
-        # sync 模式下 append 策略未就绪的成员，也走 async 补写，避免请求路径阻塞
-        if sync_missing and self.continuous_merge_strategy in ("append_then_merge", "append_only"):
+        # sync 模式下未生成出摘要的成员（append 策略未就绪 / immediate 生成超时）：
+        # 一律走 async 补写，避免「无摘要硬重开」把 dropped 历史静默丢掉。
+        if sync_missing:
             if self.enable_summary_logging and self.logger:
-                self.logger.info("[摘要调试] sync 模式 append 策略未就绪，调度 async 补写: %s", list(sync_missing.keys()))
+                self.logger.info(
+                    "[摘要调试] sync 模式未就绪成员，调度 async 补写: %s",
+                    list(sync_missing.keys()),
+                )
             async_sids = set(sync_missing.keys()) & reset_sids
             if async_sids:
                 async_map = {s: sync_missing[s] for s in async_sids}
