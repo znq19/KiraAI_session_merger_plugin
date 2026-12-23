@@ -208,6 +208,8 @@ class SessionMergerPlugin(BasePlugin):
         self._orig_update_memory = None
         self._event_bus = None
         self._drain_tasks: Dict[str, asyncio.Task] = {}
+        # 组锁 TTL 兜底释放任务（周期扫过期锁，避免批次未走到 update_memory 时队列永久滞留）
+        self._group_sweeper_task: Optional[asyncio.Task] = None
 
         # debug
         self.enable_debug_log = False
@@ -764,6 +766,8 @@ class SessionMergerPlugin(BasePlugin):
         if self.enabled and self.enable_group_agent_queue and self.group_queue is not None:
             # 落盘后释放组锁 + 调度队列（必须在 update_memory 真实完成后执行）
             self._wrap_update_memory()
+            if self._group_sweeper_task is None or self._group_sweeper_task.done():
+                self._group_sweeper_task = asyncio.create_task(self._group_queue_sweeper())
         if getattr(self, "_settle_needs_migration", False):
             self._migrate_settle_config()
 
@@ -1163,6 +1167,9 @@ class SessionMergerPlugin(BasePlugin):
                 self.group_queue.clear_all()
             except Exception:
                 pass
+        if self._group_sweeper_task and not self._group_sweeper_task.done():
+            self._group_sweeper_task.cancel()
+        self._group_sweeper_task = None
         for t in list(self._drain_tasks.values()):
             if t and not t.done():
                 t.cancel()
@@ -1215,17 +1222,21 @@ class SessionMergerPlugin(BasePlugin):
             # 3.0 起 update_memory 已异步化：包装器必须同为 async，
             # 先 await 真实落盘，再触发组队列 drain。
             async def wrapped_update_memory(session, new_chunk, *args, **kwargs):
-                result = orig(session, new_chunk, *args, **kwargs)
-                if _inspect.isawaitable(result):
-                    result = await result
-                _post_write(session)
-                return result
+                try:
+                    result = orig(session, new_chunk, *args, **kwargs)
+                    if _inspect.isawaitable(result):
+                        result = await result
+                    return result
+                finally:
+                    # 写失败也要释放组锁，避免整组卡到 TTL
+                    _post_write(session)
         else:
             # 2.x：同步实现保持同步包装（调用方不 await）
             def wrapped_update_memory(session, new_chunk, *args, **kwargs):
-                result = orig(session, new_chunk, *args, **kwargs)
-                _post_write(session)
-                return result
+                try:
+                    return orig(session, new_chunk, *args, **kwargs)
+                finally:
+                    _post_write(session)
 
         wrapped_update_memory._merger_memory_wrapped = True  # type: ignore
         sm.update_memory = wrapped_update_memory
@@ -1290,6 +1301,34 @@ class SessionMergerPlugin(BasePlugin):
             except Exception:
                 pass
         logger.info("[MERGER] session cleared/deleted: summary state dropped sid=%s", sid)
+
+    async def _group_queue_sweeper(self):
+        """周期兜底：组锁超过 TTL 仍未释放（批次未走到 update_memory / 异常中断）时强放并续跑队列。"""
+        try:
+            while True:
+                await asyncio.sleep(5.0)
+                if not self.enabled or not self.group_queue or not self.resolver:
+                    continue
+                try:
+                    expired = self.group_queue.expired_groups()
+                except Exception:
+                    continue
+                for gid in expired:
+                    logger.warning(
+                        "[MERGER queue] sweeper releasing expired group lock group=%s", gid
+                    )
+                    try:
+                        await self.group_queue.release_if_active(
+                            gid,
+                            reason="ttl_sweeper",
+                            schedule_fn=self._schedule_group_drain,
+                        )
+                    except Exception:
+                        logger.exception("[MERGER queue] sweeper release failed group=%s", gid)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("[MERGER queue] sweeper crashed")
 
     async def _on_group_memory_written(self, sid: str, group_id: str):
         # 刚写入的会话立即刷新到镜像（单 sid 一次读），保证随后的组队列重放 /

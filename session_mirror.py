@@ -171,7 +171,9 @@ class SessionMirror:
                 self.data.pop(sid, None)
                 continue
             self.data[sid] = _entry_from_session(rec, getattr(rec, "content", None))
-        self.ts = now
+        # 注意：这里只刷新了指定 sid 子集，不能把整表 ts 置新——否则其它被
+        # invalidate（已 pop 条目）的会话会因 TTL 门控跳过下一次全量刷新，
+        # 出现最长 1.5s 的镜像空洞。保留原 ts，让后续 TTL 全量刷新照常执行。
 
 
 def is_legacy_sync_sm(sm) -> bool:

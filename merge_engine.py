@@ -715,7 +715,7 @@ class MergeEngine:
         if native_total > 0 and self.logger:
             self.logger.info(
                 "[MERGER] native media refs: total=%d stale=%d replaced sid=%s",
-                sid, native_total, native_stale,
+                native_total, native_stale, sid,
             )
 
         inject_window_anchor(
@@ -1263,7 +1263,12 @@ class MergeEngine:
         return self._preheat_pending.get(sid)
 
     def _preheat_status(
-        self, sid: str, dropped: List[dict], head_text: str, group_id: str
+        self,
+        sid: str,
+        dropped: List[dict],
+        head_text: str,
+        group_id: str,
+        expected_gen: Optional[int] = None,
     ) -> Tuple[Optional[str], Optional[List[dict]]]:
         """校验 preheat_pending 是否可用，返回 (final, delta_dropped)。
 
@@ -1276,7 +1281,8 @@ class MergeEngine:
         pending = self._preheat_pending.get(sid)
         if not pending:
             return None, None
-        if pending.get("gen") is not None and pending.get("gen") != self._reset_gen.get(sid, 0):
+        gen_expected = self._reset_gen.get(sid, 0) if expected_gen is None else expected_gen
+        if pending.get("gen") is not None and pending.get("gen") != gen_expected:
             return None, None
         final = pending.get("final")
         if not final:
@@ -1350,6 +1356,9 @@ class MergeEngine:
                 missing, group_id, head_map, preprocess=self.preprocess_in_sync
             )
             finals.update(more)
+            # 现场生成成功的成员不再是"未就绪"，否则 apply_to_request 会再排一次 async 补写（重复摘要）
+            for _k in more:
+                missing.pop(_k, None)
         return finals, missing, deltas
 
     async def _write_summary_to_memory(self, sid: str, final: str, group_id: str):
@@ -1889,6 +1898,15 @@ class MergeEngine:
         out_info: dict = {}
         defer_q: list = []
         req_snapshot = list(req.messages or [])
+        # 重开前的谱系快照：build_merged_history 会在线程内把 hard_reset_sids 的谱系 +1，
+        # async 模式重开后才收割预热结果，需要用重开前的谱系校验 pending。
+        try:
+            pre_reset_gen = {
+                s: self._reset_gen.get(s, 0)
+                for s in (self._member_sids(current_sid) if current_sid else [])
+            }
+        except Exception:
+            pre_reset_gen = {}
         _task = asyncio.ensure_future(asyncio.to_thread(
             self._build_apply_result,
             event,
@@ -1953,7 +1971,13 @@ class MergeEngine:
                     delta = None
                     if isinstance(pending, dict):
                         final, delta = self._preheat_status(
-                            sid, dropped_map[sid], head_map.get(sid, ""), async_group_id
+                            sid,
+                            dropped_map[sid],
+                            head_map.get(sid, ""),
+                            async_group_id,
+                            expected_gen=pre_reset_gen.get(
+                                sid, self._reset_gen.get(sid, 0)
+                            ),
                         )
                     if final:
                         await self._write_summary_to_memory(sid, final, async_group_id)

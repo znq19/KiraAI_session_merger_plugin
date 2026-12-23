@@ -108,6 +108,15 @@ class GroupAgentQueue:
             return False
         return (now - st.started_at) > self.lock_ttl_sec
 
+    def expired_groups(self, now: Optional[float] = None) -> List[str]:
+        """当前已超过组锁 TTL 仍在运行的组（供插件 sweeper 周期兜底释放）。"""
+        now = time.time() if now is None else now
+        return [
+            gid
+            for gid, st in list(self._states.items())
+            if self._expired(st, now)
+        ]
+
     def authorize_event(self, event_id: str):
         if event_id:
             self._authorized_event_ids.add(str(event_id))

@@ -385,7 +385,8 @@ A：会删除旧记录。但摘要保留了关键信息。担心的话先用 sof
 - **🟠 3.5.x 适配**：`SessionMirror` 改为增量刷新（先拉元数据 `include_content=False` + 轻量计数，只对 updated_at/chunk 数变化的会话读 content，通常每轮 1 个）；过滤 `kind != "im"` 的会话（排除 `subagent:dm:*`），`GroupResolver` 同样拒绝 `subagent`  adapter；`_mirror_req_mismatch` 两侧都忽略 SUMMARY_MARKER（不再每次请求都判不一致强制刷新）。
 - **🟠 同秒摘要头改写可见性**：KSM 镜像增量刷新原先只看 updated_at/chunk 数，同秒内仅替换摘要头（chunk 数不变）会被误判「没变化」保留旧摘要 → 合并视图同时出现旧摘要（镜像）与新摘要（ADS 请求级）两份。现 `_mirror_req_mismatch` 额外比对摘要头内容（镜像有摘要且与请求不一致即刷新单 sid），`_on_session_memory_written` 按 sid 失效镜像条目（pop + ts=0）。
 - **🟡 其他**：`_preheat_pending` 增加谱系号（重开/清空后旧预热结果被拒绝）；`session_send` 工具描述改为改工具实例属性（3.5.x `to_list()` 每次新建 dict，旧写法是空操作）；`on_step_result_continuous_compress` 先判 enabled 再刷新镜像；`run_all.sh` 不再用 `| tail -1` 吞退出码，失败会真实非零退出。
-- **测试**：新增 `tests/test_audit_2_9_5.py`（27 项：组队列真加载/自动重放/terminate 复原、原子硬重开、增量镜像、subagent 过滤、计数口径、头校验、谱系拒绝、镜像对账）；3.5.2 全量 10 套件通过，2.34.8 9 套件通过（新套件 3.x 专属 SKIP）。
+- **复审补充修复**：组队列增加 TTL sweeper（批次未走到 `update_memory` / 异常中断时过期锁自动释放并续跑队列，不再永久滞留），`update_memory` 失败也释放组锁；`_harvest_for_group_sync` 中 immediate 现场生成成功的成员从 `missing` 剔除（不再重复 async 补写/叠加摘要）；async 模式重开后收割预热摘要改用重开前谱系校验（预热结果不再被谱系递增误拒）；`SessionMirror.refresh_sids` 不再把整表时间戳置新（避免被 invalidate 的会话在 TTL 内出现镜像空洞）；修正 native media ref 日志参数顺序。
+- **测试**：新增 `tests/test_audit_2_9_5.py`（31 项：组队列真加载/自动重放/sweeper/terminate 复原、原子硬重开、增量镜像、subagent 过滤、计数口径、头校验、谱系拒绝/expected_gen、immediate missing 去重、镜像对账）；3.5.2 全量 10 套件通过，2.34.8 9 套件通过（新套件 3.x 专属 SKIP）。
 
 ### 2.9.4
 

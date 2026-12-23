@@ -197,6 +197,36 @@ async def main():
           getattr(replayed, "sid", None))
     st = inst.group_queue._states.get(gid)
     check("H-4 重放后组锁由新批次持有", st is not None and st.running and st.active_sid == sid_b)
+    # 兜底 sweeper：组锁过期后能释放并自动重放队列（不会永久滞留）
+    await inst.group_queue.release_if_active(gid, reason="pre_h6")
+    await asyncio.sleep(0.05)
+    ev_c = KiraMessageBatchEvent(supported_elements=["text"], timestamp=0,
+                                 session=Session(adapter_name="qq", session_type="dm", peer_id="900003"))
+    ev_d = KiraMessageBatchEvent(supported_elements=["text"], timestamp=0,
+                                 session=Session(adapter_name="qq", session_type="gm", peer_id="900004"))
+    ev_d.messages = [types.SimpleNamespace(message_str="queued-d", timestamp=0,
+                                           message_id="md", self_id="0", bot=None,
+                                           sender=types.SimpleNamespace(user_id="1", nickname="u"))]
+    ok_c = await inst.group_queue.try_begin(gid, "qq:dm:900003", ev_c)
+    ok_d = await inst.group_queue.try_begin(gid, "qq:gm:900004", ev_d)
+    st = inst.group_queue._states.get(gid)
+    st.started_at = time.time() - inst.group_queue.lock_ttl_sec - 1
+    check("H-6 过期组锁可被 sweeper 识别", gid in inst.group_queue.expired_groups())
+    await inst.group_queue.release_if_active(
+        gid, reason="ttl_sweeper", schedule_fn=inst._schedule_group_drain
+    )
+    replay_d = None
+    deadline = time.monotonic() + 3
+    while time.monotonic() < deadline:
+        try:
+            ev = await asyncio.wait_for(bus.event_queue.get(), 0.2)
+        except asyncio.TimeoutError:
+            break
+        if isinstance(ev, KiraMessageBatchEvent) and getattr(ev, "sid", "") == "qq:gm:900004":
+            replay_d = ev
+            break
+    check("H-6 sweeper 释放后自动重放排队批次", ok_c and not ok_d and replay_d is not None)
+    await inst.group_queue.release_if_active(gid, reason="cleanup")
     if getattr(inst, "group_queue", None) is not None:
         inst.group_queue.clear_all()
     await pm.terminate(pid)
@@ -275,7 +305,9 @@ async def main():
     from core.agent.message import OpenAIMessage
     eng = MergeEngine(
         session_mgr=sm, resolver=resolver,
-        timeline=types.SimpleNamespace(build=lambda *a, **k: []),
+        timeline=types.SimpleNamespace(
+            build=lambda *a, **k: [me.OpenAIMessage(role="user", content="MERGED-MSG")]
+        ),
         observe_pool=None, max_merged_chunks=10, merge_token_limit=999999,
         merge_keep_turns=2, merge_reset_mode="soft", merge_check_interval_sec=0,
         chars_per_token=2.0, max_merge_sessions=8, ctx=ctx,
@@ -295,8 +327,9 @@ async def main():
     check("M1 线程构建不触碰 req", req.messages[0].content == "ORIG-REQ" and res is not None)
     if res:
         eng._apply_result_to_request(req, ev_r, res)
-        check("M1 事件循环应用后 req 已替换",
-              not any(getattr(m, "content", "") == "ORIG-REQ" for m in req.messages),
+        check("M1 事件循环应用后 req 为合并结果（非空）",
+              len(req.messages) == 1
+              and getattr(req.messages[0], "content", "") == "MERGED-MSG",
               f"msgs={len(req.messages)}")
 
     # ── 6. L-3 摘要头两侧都忽略（不再永远判不一致）──
@@ -353,6 +386,37 @@ async def main():
     eng._reset_gen[sid_g] = old_gen + 1
     f5, d5 = eng._preheat_status(sid_g, [{"role": "user", "content": "x"}], "", gid_g)
     check("L5 旧谱系 pending 被拒绝", f5 is None, f5)
+    f5b, _ = eng._preheat_status(
+        sid_g, [{"role": "user", "content": "x"}], "", gid_g, expected_gen=0
+    )
+    check("L5 传入重开前谱系时可接受旧 pending", f5b == "OLD", f5b)
+
+    # P2a：immediate 现场生成成功的成员必须从 missing 剔除（不再重复 async 补写）
+    sid_h = "qq:gm:960001"
+    await seed(sid_h, 2, "h")
+    gid_h = resolver.resolve_group_id(sid_h)
+    eng_imm = MergeEngine(
+        session_mgr=sm, resolver=resolver,
+        timeline=types.SimpleNamespace(build=lambda *a, **k: []),
+        observe_pool=None, max_merged_chunks=10, merge_token_limit=999999,
+        merge_keep_turns=2, merge_reset_mode="hard", merge_check_interval_sec=0,
+        chars_per_token=2.0, max_merge_sessions=8, ctx=ctx,
+        summarize_mode="sync", summarize_model="", summarize_timeout_sec=5.0,
+        enable_summary_logging=False, summary_store=None, cumulative_summary=True,
+        write_through=True, merge_order_mode="time", merge_trigger_mode="tokens",
+        merge_trigger_rounds=0, preheat_ratio=0.0, sync_wait_timeout=0,
+        continuous_merge_strategy="immediate", background_merge_timeout_sec=5.0,
+        merge_timeout_sec=5.0, enable_window_anchor=False, logger=None,
+    )
+    async def _fake_summarize_members(dropped_map, gid, head_map=None, preprocess=None):
+        return {k: "IMM-SUM" for k in dropped_map}
+    eng_imm._summarize_members = _fake_summarize_members
+    fin_imm, miss_imm, _del_imm = await eng_imm._harvest_for_group_sync(
+        {sid_h: [{"role": "user", "content": "x"}]}, gid_h, {}
+    )
+    check("P2a immediate 摘要成功成员不留在 missing",
+          fin_imm.get(sid_h) == "IMM-SUM" and sid_h not in miss_imm,
+          f"finals={list(fin_imm)} missing={list(miss_imm)}")
 
     # ── 8. M-3 _write_summary_to_memory 头部被改后拒绝覆盖 ──
     sid_w = "qq:gm:950001"
