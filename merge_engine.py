@@ -1753,10 +1753,11 @@ class MergeEngine:
         # 谱系只增不删会随短命会话缓慢增长：超过上限时清理无在飞任务/无 pending
         # 且未持重置锁的旧条目（保留当前 sid 与所有仍可能被任务校验的 sid）。
         if len(self._reset_gen) > 1024:
+            alive = lambda d: {k for k, t in d.items() if t is not None and not t.done()}
             active = (
-                set(self._summary_tasks)
-                | set(self._preheat_tasks)
-                | set(self._background_merge_tasks)
+                alive(self._summary_tasks)
+                | alive(self._preheat_tasks)
+                | alive(self._background_merge_tasks)
                 | set(self._preheat_pending)
                 | {sid}
             )
@@ -1766,7 +1767,7 @@ class MergeEngine:
                 if _k in active:
                     continue
                 try:
-                    lk = self._reset_locks.get(_k)
+                    lk = self._reset_locks.get(self._group_id(_k))
                 except Exception:
                     lk = None
                 if lk is not None and lk.locked():

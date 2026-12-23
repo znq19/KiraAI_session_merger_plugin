@@ -496,6 +496,18 @@ async def main():
     await gq.release_if_active("qq:all", reason="cleanup")
     check("compat 空 plugin_dir 不扫 CWD",
           cu_mod._find_plugin_id_on_disk(types.SimpleNamespace(plugin_dir="", has_plugin=lambda p: False), ("X",)) is None)
+    _cwd_old = os.getcwd()
+    _fake_cwd = WORK / "fake_cwd"
+    (_fake_cwd / "xdir").mkdir(parents=True, exist_ok=True)
+    (_fake_cwd / "xdir" / "manifest.json").write_text(
+        json.dumps({"plugin_id": "X"}), encoding="utf-8")
+    try:
+        os.chdir(_fake_cwd)
+        check("compat 空 plugin_dir 不误扫当前工作目录 manifest",
+              cu_mod._find_plugin_id_on_disk(types.SimpleNamespace(
+                  plugin_dir="", has_plugin=lambda p: False), ("X",)) is None)
+    finally:
+        os.chdir(_cwd_old)
 
     # ── 10. F3 flush_deferred 取消安全（逐条出队，未处理项留在队列）──
     saved_flush = sm_mod._flush_hard_reset
