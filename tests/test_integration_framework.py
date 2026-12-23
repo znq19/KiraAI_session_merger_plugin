@@ -130,7 +130,7 @@ def main():
     # 双世代：3.0 的 SessionManager 经 DatabaseService 持久化（db=None 会在
     # get_sessions 时报 None.list_chat_sessions）；2.x 是文件式，db 用不到。
     # 探测 core.db.db_mgr：存在即 3.0 ⇒ 起一个临时 sqlite 真库。
-    if hasattr(SessionManager, "initialize"):  # 3.0：SessionManager 走 DatabaseService
+    if hasattr(SessionManager, "update_session"):  # 3.0+：SessionManager 走 DatabaseService
         from core.db.db_mgr import DatabaseManager
         from core.db.service import DatabaseService
         _dbm = DatabaseManager(f"sqlite+aiosqlite:///{data_dir}/it_session_merger.db")
@@ -138,7 +138,8 @@ def main():
         asyncio.run(_dbm.init())
         asyncio.run(_dbs.init_tables())
         sess = SessionManager(db=_dbs, kira_config=cfg, event_bus=None)
-        asyncio.run(sess.initialize())
+        if hasattr(sess, "initialize"):
+            asyncio.run(sess.initialize())
     else:
         sess = SessionManager(db=None, kira_config=cfg, event_bus=None)
 
