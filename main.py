@@ -2005,7 +2005,6 @@ class SessionMergerPlugin(BasePlugin):
         from .session_mirror import (
             is_legacy_sync_sm, peek_mirror, refresh_mirror_sid,
         )
-        from .summarizer import SUMMARY_MARKER
         if is_legacy_sync_sm(sm):
             return
         sid = getattr(event, "sid", "") or ""

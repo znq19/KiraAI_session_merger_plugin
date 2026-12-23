@@ -18,8 +18,7 @@ from .hard_reset import (
 )
 from .memory_access import pick_member_sids
 from .session_mirror import (
-    flush_deferred, refresh_mirror, sm_read_chunks, sm_transform_chunks,
-    sm_write_chunks,
+    flush_deferred, refresh_mirror, sm_transform_chunks,
 )
 from .observe_pool import ObservePool
 from .reset_policy import (
