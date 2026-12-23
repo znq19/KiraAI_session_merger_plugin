@@ -2,7 +2,7 @@
 
 [![Ask DeepWiki](https://deepwiki.com/badge.svg)](https://deepwiki.com/znq19/KiraAI_session_merger_plugin)
 
-**版本 2.9.4** · 适用于 KiraAI `core >= 2.29.6`（含 v2.34.2、3.0 全系列）
+**版本 2.9.5** · 适用于 KiraAI `core >= 2.29.6`（含 v2.34.2、3.0 全系列）
 
 > 装上它，你的 AI 在哪个群、哪个私聊都是**同一个人**——记得跨会话的经历，分得清"现在在跟谁说话"。
 >
@@ -72,6 +72,8 @@ KiraAI 默认行为：**每个群聊、每个私聊各自独立记忆**，换一
 每条 user 消息前面会标注来源（如 `[群A]`），AI 回复不加前缀。
 
 ### 组内排队 —— 两个群同时 @ 怎么办？
+
+> 注：排队的批次会在前一个批次落盘后以**新的 event_id** 重新派发；框架入站归档自带去重，但其它插件的 batch 钩子会再次收到该批次（计数/注入类插件会各多处理一次）。
 
 ```
 群A在跑 → 群B消息来了 → 排队等待
@@ -374,6 +376,23 @@ A：会删除旧记录。但摘要保留了关键信息。担心的话先用 sof
 
 <details>
 <summary><strong>更新日志 Changelog</strong></summary>
+
+### 2.9.5
+
+- **🔴 组队列真正接线（此前是死代码）**：`_build_components` 从未实例化 `GroupAgentQueue`，`_wrap_update_memory` 也从未被调用 → `enable_group_agent_queue=true`（默认）的「合并组单窗口 / 组内排队」完全未生效。现已在 `initialize` 中实例化并按开关 wrap `update_memory`，落盘后释放组锁并自动重放排队批次。
+- **🔴 硬重开延迟写不再丢新回合**：3.0 下 hard reset 入队时只记参数，`flush_deferred` 冲刷时重读最新记忆再应用「留 keep 轮 + 融合摘要」；超时僵尸线程的迟到写也不会用旧快照覆盖期间 append 的回合。
+- **🔴 线程区不再改 `req`**：`_build_apply_result` 只读合并并返回数据，事件循环在 `await` 成功后才把结果写进 `req.messages` / 系统提示；`to_thread` 超时后线程继续跑也不会污染正在发送的请求。
+- **🔴 摘要头部安全写回**：`_write_summary_head_safe` 改用 `sm_transform_chunks` 在框架 `_write_lock` 内完成「读→头部校验→写」（3.5.x），`_write_summary_to_memory` 的 `check_head=False` 改为校验头部（不再覆盖 ADS/其它写者刚写的新摘要）。
+- **🔴 无摘要硬重开修复**：`_estimate_group_tokens` / `_should_compress_continuously` 统一复用 `count_messages_tokens`（dict 消息也计 reasoning_content / list-text / tool_calls JSON），预检与真实合并口径一致；sync 未生成出摘要的成员（immediate 超时 / append 未就绪）一律补写 async 摘要，不再静默丢历史；`_summarize_members` 超时改为收集已完成成员的部分结果。
+- **🟠 3.5.x 适配**：`SessionMirror` 改为增量刷新（先拉元数据 `include_content=False` + 轻量计数，只对 updated_at/chunk 数变化的会话读 content，通常每轮 1 个）；过滤 `kind != "im"` 的会话（排除 `subagent:dm:*`），`GroupResolver` 同样拒绝 `subagent`  adapter；`_mirror_req_mismatch` 两侧都忽略 SUMMARY_MARKER（不再每次请求都判不一致强制刷新）。
+- **🟠 同秒摘要头改写可见性**：KSM 镜像增量刷新原先只看 updated_at/chunk 数，同秒内仅替换摘要头（chunk 数不变）会被误判「没变化」保留旧摘要 → 合并视图同时出现旧摘要（镜像）与新摘要（ADS 请求级）两份。现 `_mirror_req_mismatch` 额外比对摘要头内容（镜像有摘要且与请求不一致即刷新单 sid），`_on_session_memory_written` 按 sid 失效镜像条目（pop + ts=0）。
+- **🟠 数据保活收尾**：摘要 store `set()` 刷新插入顺序（同秒并列裁剪不会淘汰刚更新的条目）；`_update_store_after_reset` 只写入真正生成的摘要、不再对「本次未生成摘要的成员」pop 旧累计 store（此前 async/未就绪硬重开会提前清空 store，破坏 F1 的旧摘要保留）；`_summary_tasks` / `_background_merge_tasks` 的 finally 全部改为身份守卫（旧任务取消后不再误摘新任务）；摘要 store 超 500 条按更新时间裁剪。
+- **🟠 谱系清理细节（三轮补充）**：`forget_session` 的 1024 上限清理按 `_group_id(sid)` 查重置锁（原来按 sid 查永远查不到）且只计入未完成任务。
+- **🟠 第二轮全量审计补充**：① anchor 不再拼进宿主 `chat_env` Jinja 模板正文（标题/群名含 `{{ }}`/`{% %}` 会触发 StrictUndefined 或模板求值）——改为独立 `chat_env` 动态 Prompt（`render_template=False, persist=False`）+ 单次占位替换；② CCS / history_plugin / ADS 互斥检测补充扫描 `plugins` 目录 manifest（加载顺序无关：KSM 先加载也能提前禁用后加载的 CCS/history/ADS）；③ 组队列重放批次标 `_qm_self`（sustained-chat / default-chat(z) 的 QueueMerge 与 midflight 直接放行，不会把重放批次再扣进 pending）；`release_if_active` 支持 `written_at`（延迟的旧 update_memory 不误放新锁）与 `require_expired`（sweeper 不误放未过期新锁）；④ 组锁 TTL sweeper（5s 周期，过期锁自动释放并续跑队列）。
+- **🟠 三轮审计补充**：① 修复既有 hard+async 摘要丢失：async hard 重开已剥头时写回期望头改为 `""`（原来拿重开前旧头当期望头必失败），且写回失败重对齐路径 `_resolve_base(preserve_store=True)` 不会因镜像刚 invalidate 读不到内容而 `pop` 掉累计 store；② `flush_deferred` 改为逐条出队，取消时未处理项保留可重放；③ `_reset_gen` 超 1024 条清理无在飞任务/未持锁旧条目；④ compat 目录扫描空 `plugin_dir` 不退化扫 CWD。
+- **🟡 其他**：`_preheat_pending` 增加谱系号（重开/清空后旧预热结果被拒绝）；`session_send` 工具描述改为改工具实例属性（3.5.x `to_list()` 每次新建 dict，旧写法是空操作）；`on_step_result_continuous_compress` 先判 enabled 再刷新镜像；`run_all.sh` 不再用 `| tail -1` 吞退出码，失败会真实非零退出。
+- **复审补充修复**：组队列增加 TTL sweeper（批次未走到 `update_memory` / 异常中断时过期锁自动释放并续跑队列，不再永久滞留），`update_memory` 失败也释放组锁；`_harvest_for_group_sync` 中 immediate 现场生成成功的成员从 `missing` 剔除（不再重复 async 补写/叠加摘要）；async 模式重开后收割预热摘要改用重开前谱系校验（预热结果不再被谱系递增误拒）；`SessionMirror.refresh_sids` 不再把整表时间戳置新（避免被 invalidate 的会话在 TTL 内出现镜像空洞）；修正 native media ref 日志参数顺序。
+- **测试**：新增 `tests/test_audit_2_9_5.py`（49 项：组队列真加载/自动重放/sweeper/terminate 复原、原子硬重开、增量镜像、subagent 过滤、计数口径、头校验、谱系拒绝/expected_gen、immediate missing 去重、镜像对账、anchor 模板安全、compat 目录扫描、written_at/require_expired 防误放、hard+async 旧摘要保活、flush 取消安全）；3.5.2 全量 10 套件通过，2.34.8 9 套件通过（新套件 3.x 专属 SKIP）。
 
 ### 2.9.4
 

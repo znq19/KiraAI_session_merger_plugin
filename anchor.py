@@ -92,11 +92,15 @@ def build_anchor_vars(event) -> Dict[str, str]:
 def render_window_anchor(event, template: str) -> str:
     if not template or not str(template).strip():
         return ""
+    import re
+
     vars_map = build_anchor_vars(event)
-    text = str(template)
-    for key, val in vars_map.items():
-        text = text.replace("{" + key + "}", val)
-    return text.strip()
+    # 单次替换：避免标题/会话名里恰好含有 {sid} 之类的字面量被二次展开
+    return re.sub(
+        r"\{([A-Za-z_][A-Za-z0-9_]*)\}",
+        lambda m: vars_map.get(m.group(1), m.group(0)),
+        str(template),
+    ).strip()
 
 
 def inject_window_anchor(req, event, template: str, enabled: bool = True) -> bool:
@@ -111,19 +115,18 @@ def inject_window_anchor(req, event, template: str, enabled: bool = True) -> boo
         if system_prompt is None:
             return False
 
-        for p in system_prompt:
-            name = getattr(p, "name", None) if not isinstance(p, dict) else p.get("name")
-            if name == "chat_env":
-                content = getattr(p, "content", None) if not isinstance(p, dict) else p.get("content")
-                content = (content or "") + "\n" + text
-                if isinstance(p, dict):
-                    p["content"] = content
-                else:
-                    p.content = content
-                return True
-
+        # 独立 prompt（name=chat_env → 框架会随动态段挪到最新 user 消息前，前缀缓存友好），
+        # 绝不能拼进宿主 chat_env 的 Jinja 模板正文：标题/群名若含 {{ }} 或 {% %}
+        # 会在 assemble_prompt 渲染时触发 StrictUndefined 报错或被模板求值。
+        # render_template=False 保证 anchor 文本按字面量输出；persist=False 不落历史。
         system_prompt.append(
-            Prompt(text, name="session_merger_anchor", source="kira_session_merger")
+            Prompt(
+                text,
+                name="chat_env",
+                source="kira_session_merger",
+                persist=False,
+                render_template=False,
+            )
         )
         return True
     except Exception:

@@ -108,6 +108,15 @@ class GroupAgentQueue:
             return False
         return (now - st.started_at) > self.lock_ttl_sec
 
+    def expired_groups(self, now: Optional[float] = None) -> List[str]:
+        """当前已超过组锁 TTL 仍在运行的组（供插件 sweeper 周期兜底释放）。"""
+        now = time.time() if now is None else now
+        return [
+            gid
+            for gid, st in list(self._states.items())
+            if self._expired(st, now)
+        ]
+
     def authorize_event(self, event_id: str):
         if event_id:
             self._authorized_event_ids.add(str(event_id))
@@ -258,6 +267,8 @@ class GroupAgentQueue:
         event_id: str = "",
         reason: str = "",
         schedule_fn=None,
+        require_expired: bool = False,
+        written_at: float = 0.0,
     ) -> bool:
         """
         若当前组锁由该 sid（及可选 event_id）持有则释放。
@@ -274,6 +285,13 @@ class GroupAgentQueue:
                 return False
             now = time.time()
             expired = self._expired(st, now)
+            # 延迟到达的旧 update_memory 释放任务：若当前锁是在这次写入之后才
+            # 拿到的（同 sid 的后续重放批次），不能放掉新锁。
+            if written_at and st.started_at > written_at:
+                return False
+            if require_expired and not expired:
+                # sweeper 专用：拿锁时已不再过期（可能刚换成新批次）→ 不误放
+                return False
             if sid and st.active_sid != sid and not expired:
                 return False
             if (
@@ -304,7 +322,7 @@ class GroupAgentQueue:
             await schedule_fn(group_id)
         return True
 
-    async def on_memory_written(self, sid: str, group_id: str, schedule_fn):
+    async def on_memory_written(self, sid: str, group_id: str, schedule_fn, written_at: float = 0.0):
         """官方 update_memory 之后：主释放路径。"""
         if not sid or not group_id:
             return
@@ -313,6 +331,7 @@ class GroupAgentQueue:
             sid=sid,
             reason="memory_written",
             schedule_fn=schedule_fn,
+            written_at=written_at,
         )
 
     async def force_release(self, group_id: str, reason: str = "", schedule_fn=None):

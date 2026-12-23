@@ -51,7 +51,11 @@ def safe_session_meta(session_mgr, sid: str) -> Dict[str, Any]:
     except Exception:
         ts = 0
     mem = sd.get("memory") or []
-    chunk_count = len(mem) if isinstance(mem, list) else 0
+    stored_count = sd.get("chunk_count")
+    if isinstance(stored_count, int):
+        chunk_count = max(0, stored_count)
+    else:
+        chunk_count = len(mem) if isinstance(mem, list) else 0
     return {
         "title": str(sd.get("title") or "").strip(),
         "timestamp": ts,

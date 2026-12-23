@@ -7,11 +7,24 @@ from typing import Dict, List, Optional, Tuple
 from core.agent.message import OpenAIMessage
 
 
-def count_messages_tokens(messages: List[OpenAIMessage], chars_per_token: float = 2.0) -> int:
+def _msg_get(msg, key, default=None):
+    if isinstance(msg, dict):
+        return msg.get(key, default)
+    return getattr(msg, key, default)
+
+
+def count_messages_tokens(
+    messages: List[OpenAIMessage], chars_per_token: float = 2.0
+) -> int:
+    """统一口径：content 文本 + tool_calls JSON + reasoning_content + 每消息 4。
+
+    同时接受 OpenAIMessage 与 dict（会话记忆原始形态），保证
+    build_merged_history / 预检 / 预热触发三处估算一致。
+    """
     cpt = max(0.1, float(chars_per_token or 2.0))
     total = 0
     for m in messages:
-        content = getattr(m, "content", None)
+        content = _msg_get(m, "content")
         if content is None:
             text = ""
         elif isinstance(content, str):
@@ -27,10 +40,10 @@ def count_messages_tokens(messages: List[OpenAIMessage], chars_per_token: float 
             text = str(content)
         total += max(1, int(len(text) / cpt) + 1) if text else 0
         total += 4
-        tcs = getattr(m, "tool_calls", None) or []
+        tcs = _msg_get(m, "tool_calls") or []
         if tcs:
-            total += max(1, int(len(json.dumps(tcs, ensure_ascii=False)) / cpt) + 1)
-        rc = getattr(m, "reasoning_content", "") or ""
+            total += max(1, int(len(json.dumps(tcs, ensure_ascii=False, default=str)) / cpt) + 1)
+        rc = _msg_get(m, "reasoning_content", "") or ""
         if rc:
             total += max(1, int(len(str(rc)) / cpt) + 1)
     return total

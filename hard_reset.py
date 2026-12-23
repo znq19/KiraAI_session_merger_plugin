@@ -16,7 +16,7 @@ from typing import List, Optional
 
 from .summarizer import SUMMARY_MARKER, extract_summary_text
 from .memory_access import safe_fetch_memory
-from .session_mirror import defer_or_recreate, defer_or_write
+from .session_mirror import defer_hard_reset
 
 
 def _clean_and_chunk(flat: List[dict]) -> List[List[dict]]:
@@ -158,11 +158,30 @@ def hard_reset_session(
 
         # 双世代写回（特征识别，不绑版本号）：
         #   2.x：直写（write_memory / delete+重建，本函数在 to_thread 线程区运行）；
-        #   3.0：异步接口不能在此 await —— 写操作入 defer 队列，由异步调用方冲刷。
-        if write_through:
-            defer_or_write(session_mgr, sid, to_write, defer, logger=logger)
+        #   3.0：异步接口不能在此 await —— 入 defer 队列记录「keep+摘要」参数，
+        #        flush 时重读最新记忆再应用变换（期间 append 的新回合不会被覆盖）。
+        if hasattr(session_mgr, "write_memory"):
+            if write_through:
+                session_mgr.write_memory(sid, to_write)
+            else:
+                try:
+                    from .session_mirror import record_own_delete
+                    record_own_delete(session_mgr, sid, safe_fetch_memory(session_mgr, sid) or [])
+                except Exception:
+                    pass
+                session_mgr.delete_session(sid)
+                session_mgr.get_session_info(sid)
+                session_mgr.write_memory(sid, to_write)
         else:
-            defer_or_recreate(session_mgr, sid, to_write, defer, logger=logger)
+            defer_hard_reset(
+                session_mgr,
+                sid,
+                keep_turns,
+                summary_chunk,
+                write_through,
+                defer,
+                logger=logger,
+            )
 
         if logger:
             logger.warning(

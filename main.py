@@ -65,6 +65,7 @@ from .group_resolver import GroupResolver
 from .history_tool import HistoryToolService
 from .merge_engine import MergeEngine
 from .observe_pool import ObservePool
+from .summarizer import SUMMARY_MARKER
 from .timeline import TimelineBuilder
 
 
@@ -207,6 +208,8 @@ class SessionMergerPlugin(BasePlugin):
         self._orig_update_memory = None
         self._event_bus = None
         self._drain_tasks: Dict[str, asyncio.Task] = {}
+        # 组锁 TTL 兜底释放任务（周期扫过期锁，避免批次未走到 update_memory 时队列永久滞留）
+        self._group_sweeper_task: Optional[asyncio.Task] = None
 
         # debug
         self.enable_debug_log = False
@@ -746,10 +749,25 @@ class SessionMergerPlugin(BasePlugin):
             locate_cfg=self.locate_cfg,
         )
 
+        # 合并组单一 Agent 队列（组内串行）：之前只声明了字段但从未实例化，
+        # 导致 enable_group_agent_queue 形同虚设。这里真正接上。
+        self.group_queue = GroupAgentQueue(
+            enabled=self.enable_group_agent_queue,
+            lock_ttl_sec=self.group_agent_lock_ttl_sec,
+            settle_sec=self.group_agent_settle_sec,
+            max_queue_per_group=self.group_agent_max_queue,
+            logger=logger,
+        )
+
     async def initialize(self):
         self.data_dir = self.ctx.get_plugin_data_dir()
         self._load_cfg()
         self._build_components()
+        if self.enabled and self.enable_group_agent_queue and self.group_queue is not None:
+            # 落盘后释放组锁 + 调度队列（必须在 update_memory 真实完成后执行）
+            self._wrap_update_memory()
+            if self._group_sweeper_task is None or self._group_sweeper_task.done():
+                self._group_sweeper_task = asyncio.create_task(self._group_queue_sweeper())
         if getattr(self, "_settle_needs_migration", False):
             self._migrate_settle_config()
 
@@ -1037,24 +1055,36 @@ class SessionMergerPlugin(BasePlugin):
         except Exception:
             pass
         try:
-            for td in tool_mgr.tool_set.to_list():
-                fn = td.get("function") or {}
-                if fn.get("name") == "session_send":
-                    fn["description"] = (
-                        "【合并模式·跨会话请求】切换到目标会话，带着合并上文继续执行。"
-                        "仅当 target ≠ 当前会话时使用；当前会话请直接输出 xml。"
-                        "用户说「去群里/去私聊/到某会话聊」或任务应在另一会话完成时，应主动调用。"
-                        f"{target_examples}。"
-                        "成功后任务交给目标会话；不要在源会话替目标执行业务工具；"
-                        "同一目标短时间勿重复调用。"
-                    )
-                    props = (fn.get("parameters") or {}).get("properties") or {}
-                    if "description" in props:
-                        props["description"]["description"] = (
-                            "跨会话请求说明：将在目标会话执行的任务（写清做什么即可）。"
-                        )
-
-                    break
+            desc_text = (
+                "【合并模式·跨会话请求】切换到目标会话，带着合并上文继续执行。"
+                "仅当 target ≠ 当前会话时使用；当前会话请直接输出 xml。"
+                "用户说「去群里/去私聊/到某会话聊」或任务应在另一会话完成时，应主动调用。"
+                f"{target_examples}。"
+                "成功后任务交给目标会话；不要在源会话替目标执行业务工具；"
+                "同一目标短时间勿重复调用。"
+            )
+            params_desc = "跨会话请求说明：将在目标会话执行的任务（写清做什么即可）。"
+            mutated = False
+            # 3.5.x 起 tool_set.to_list() 每次由 tool.get_schema() 现生成 dict，
+            # 改临时 dict 是空操作 → 直接改工具实例上的 description/parameters。
+            if ss_tool is not None and hasattr(ss_tool, "description"):
+                ss_tool.description = desc_text
+                params = getattr(ss_tool, "parameters", None)
+                if isinstance(params, dict):
+                    props = params.get("properties") or {}
+                    if isinstance(props, dict) and isinstance(props.get("description"), dict):
+                        props["description"]["description"] = params_desc
+                mutated = True
+            if not mutated:
+                # 旧框架兼容：to_list() 返回持久 dict
+                for td in tool_mgr.tool_set.to_list():
+                    fn = td.get("function") or {}
+                    if fn.get("name") == "session_send":
+                        fn["description"] = desc_text
+                        props = (fn.get("parameters") or {}).get("properties") or {}
+                        if isinstance(props.get("description"), dict):
+                            props["description"]["description"] = params_desc
+                        break
         except Exception:
             pass
 
@@ -1137,6 +1167,9 @@ class SessionMergerPlugin(BasePlugin):
                 self.group_queue.clear_all()
             except Exception:
                 pass
+        if self._group_sweeper_task and not self._group_sweeper_task.done():
+            self._group_sweeper_task.cancel()
+        self._group_sweeper_task = None
         for t in list(self._drain_tasks.values()):
             if t and not t.done():
                 t.cancel()
@@ -1167,7 +1200,7 @@ class SessionMergerPlugin(BasePlugin):
         plugin = self
         orig = self._orig_update_memory
 
-        def _post_write(session):
+        def _post_write(session, written_at: float = 0.0):
             try:
                 if plugin.enabled and plugin.group_queue and plugin.resolver:
                     sid = str(session or "")
@@ -1177,7 +1210,7 @@ class SessionMergerPlugin(BasePlugin):
                         try:
                             loop = asyncio.get_running_loop()
                             loop.create_task(
-                                plugin._on_group_memory_written(sid, gid)
+                                plugin._on_group_memory_written(sid, gid, written_at)
                             )
                         except RuntimeError:
                             pass
@@ -1189,17 +1222,21 @@ class SessionMergerPlugin(BasePlugin):
             # 3.0 起 update_memory 已异步化：包装器必须同为 async，
             # 先 await 真实落盘，再触发组队列 drain。
             async def wrapped_update_memory(session, new_chunk, *args, **kwargs):
-                result = orig(session, new_chunk, *args, **kwargs)
-                if _inspect.isawaitable(result):
-                    result = await result
-                _post_write(session)
-                return result
+                try:
+                    result = orig(session, new_chunk, *args, **kwargs)
+                    if _inspect.isawaitable(result):
+                        result = await result
+                    return result
+                finally:
+                    # 写失败也要释放组锁，避免整组卡到 TTL
+                    _post_write(session, time.time())
         else:
             # 2.x：同步实现保持同步包装（调用方不 await）
             def wrapped_update_memory(session, new_chunk, *args, **kwargs):
-                result = orig(session, new_chunk, *args, **kwargs)
-                _post_write(session)
-                return result
+                try:
+                    return orig(session, new_chunk, *args, **kwargs)
+                finally:
+                    _post_write(session, time.time())
 
         wrapped_update_memory._merger_memory_wrapped = True  # type: ignore
         sm.update_memory = wrapped_update_memory
@@ -1218,15 +1255,19 @@ class SessionMergerPlugin(BasePlugin):
         self._memory_write_wrapped = False
 
     async def _on_session_memory_written(self, event):
-        # 外部写入后镜像即过期（3.0）；2.x live dict 直通此调用不做事
-        try:
-            from .session_mirror import invalidate_mirror
-            invalidate_mirror(getattr(self.ctx, "session_mgr", None))
-        except Exception:
-            pass
-        """框架会话记忆被写入：写入为空（用户清空会话）时丢弃该会话的摘要状态。"""
+        """框架会话记忆被写入：写入为空（用户清空会话）时丢弃该会话的摘要状态。
+
+        外部写入（ADS/reboot/用户）后按 sid 失效镜像条目（pop + ts=0）：
+        只设 ts=0 时，同秒内 chunk 数不变、updated_at 不变的内容改写（例如仅替换
+        头部摘要）会被增量刷新误判为"没变化"而保留旧内容。
+        """
         payload = getattr(event, "payload", None) or {}
         sid = payload.get("session")
+        try:
+            from .session_mirror import invalidate_mirror
+            invalidate_mirror(getattr(self.ctx, "session_mgr", None), sid)
+        except Exception:
+            pass
         if sid and not payload.get("new_memory"):
             self._forget_session_state(sid)
 
@@ -1240,15 +1281,21 @@ class SessionMergerPlugin(BasePlugin):
             pass
 
     async def _on_session_deleted(self, event):
-        try:
-            from .session_mirror import invalidate_mirror
-            _p = getattr(event, "payload", None) or {}
-            invalidate_mirror(getattr(self.ctx, "session_mgr", None), _p.get("session"))
-        except Exception:
-            pass
-        """框架会话被删除：丢弃该会话的累计摘要与暂存。"""
+        """框架会话被删除：丢弃该会话的累计摘要与暂存。
+
+        自己 delete+重建（hard_write_through=false）触发的 session_deleted
+        按指纹忽略一次；真实外部删除照常清理。
+        """
         payload = getattr(event, "payload", None) or {}
         sid = payload.get("session")
+        sm = getattr(self.ctx, "session_mgr", None)
+        try:
+            from .session_mirror import consume_own_delete, invalidate_mirror
+            invalidate_mirror(sm, sid)
+            if sid and consume_own_delete(sm, sid, payload.get("old_memory")):
+                return
+        except Exception:
+            pass
         if sid:
             self._forget_session_state(sid)
 
@@ -1261,16 +1308,48 @@ class SessionMergerPlugin(BasePlugin):
                 pass
         logger.info("[MERGER] session cleared/deleted: summary state dropped sid=%s", sid)
 
-    async def _on_group_memory_written(self, sid: str, group_id: str):
-        from .session_mirror import refresh_mirror
+    async def _group_queue_sweeper(self):
+        """周期兜底：组锁超过 TTL 仍未释放（批次未走到 update_memory / 异常中断）时强放并续跑队列。"""
         try:
-            await refresh_mirror(getattr(self.ctx, "session_mgr", None))
+            while True:
+                await asyncio.sleep(5.0)
+                if not self.enabled or not self.group_queue or not self.resolver:
+                    continue
+                try:
+                    expired = self.group_queue.expired_groups()
+                except Exception:
+                    continue
+                for gid in expired:
+                    logger.warning(
+                        "[MERGER queue] sweeper releasing expired group lock group=%s", gid
+                    )
+                    try:
+                        await self.group_queue.release_if_active(
+                            gid,
+                            reason="ttl_sweeper",
+                            schedule_fn=self._schedule_group_drain,
+                            require_expired=True,
+                        )
+                    except Exception:
+                        logger.exception("[MERGER queue] sweeper release failed group=%s", gid)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("[MERGER queue] sweeper crashed")
+
+    async def _on_group_memory_written(self, sid: str, group_id: str, written_at: float = 0.0):
+        # 刚写入的会话立即刷新到镜像（单 sid 一次读），保证随后的组队列重放 /
+        # 下一次合并能看到刚落盘的内容；其它会话沿用 TTL/事件失效即可。
+        from .session_mirror import refresh_mirror_sid
+        try:
+            await refresh_mirror_sid(getattr(self.ctx, "session_mgr", None), sid)
         except Exception:
             pass
         if not self.group_queue:
             return
         await self.group_queue.on_memory_written(
-            sid, group_id, schedule_fn=self._schedule_group_drain
+            sid, group_id, schedule_fn=self._schedule_group_drain,
+            written_at=written_at,
         )
 
     async def _schedule_group_drain(self, group_id: str):
@@ -1308,6 +1387,10 @@ class SessionMergerPlugin(BasePlugin):
                 adapter=pending.adapter,
                 session=pending.session,
                 messages=list(pending.messages),
+                # _qm_self：sustained-chat / default-chat(z) 的板队合并与 midflight 都把它视为
+                # 「自发布重放」直接放行——原批次被组队列 stop 前可能已被它们登记为
+                # in-flight，不带此标记会被它们再次拦截进 pending（stall 后才恢复）。
+                extra={"_qm_self": True, "ksm_group_replay": True},
             )
             self.group_queue.authorize_event(batch.event_id)
             bus = getattr(self.ctx, "event_bus", None)
@@ -1977,13 +2060,25 @@ class SessionMergerPlugin(BasePlugin):
         from .session_mirror import (
             is_legacy_sync_sm, peek_mirror, refresh_mirror_sid,
         )
-        from .summarizer import SUMMARY_MARKER
         if is_legacy_sync_sm(sm):
             return
         sid = getattr(event, "sid", "") or ""
         if not sid:
             return
 
+        data = (peek_mirror(sm) or {}).get(sid) or {}
+        memory = data.get("memory") or []
+        if self._mirror_req_mismatch(memory, req.messages or []):
+            # 只刷新当前会话，不把全部会话内容重新拉一遍
+            await refresh_mirror_sid(sm, sid)
+
+    @staticmethod
+    def _mirror_req_mismatch(memory, req_messages) -> bool:
+        """镜像记忆 vs 请求 messages 是否不一致（请求级摘要注入两侧都忽略）。
+
+        修复：旧实现只从 req 侧跳过 SUMMARY_MARKER，mirror 侧不跳过 →
+        只要记忆头部有摘要（ADS/KSM/reboot 都会写），每次请求都判不一致并强制刷新。
+        """
         def _fp(m):
             if isinstance(m, dict):
                 role, c = m.get("role", ""), m.get("content", "")
@@ -1992,17 +2087,41 @@ class SessionMergerPlugin(BasePlugin):
             text = c if isinstance(c, str) else str(c)
             return (role, text[:200])
 
-        data = (peek_mirror(sm) or {}).get(sid) or {}
-        mirror_flat = [m for c in (data.get("memory") or []) for m in c]
-        req_flat = []
-        for m in (req.messages or []):
-            c = getattr(m, "content", "")
-            if isinstance(c, str) and c.startswith(SUMMARY_MARKER):
-                continue
-            req_flat.append(m)
-        if [_fp(m) for m in mirror_flat] != [_fp(m) for m in req_flat]:
-            # 只刷新当前会话，不把全部会话内容重新拉一遍
-            await refresh_mirror_sid(sm, sid)
+        def _is_summary(m):
+            if isinstance(m, dict):
+                c = m.get("content", "")
+            else:
+                c = getattr(m, "content", "")
+            return isinstance(c, str) and c.startswith(SUMMARY_MARKER)
+
+        def _content(m):
+            if isinstance(m, dict):
+                return m.get("content", "")
+            return getattr(m, "content", "")
+
+        # 摘要头内容对比：镜像里有摘要、而请求头摘要与它不一致（例如 ADS 同秒内
+        # 刚改写摘要头，事件还没被消费）→ 判不一致并刷新，避免合并视图同时出现
+        # 旧的（来自镜像）和新的（来自请求）两份摘要。
+        # 镜像没有摘要而请求有（ADS 请求级截断桥）不算不一致（磁盘本来就没有）。
+        mirror_head = ""
+        if memory and memory[0]:
+            first = memory[0][0]
+            if _is_summary(first):
+                mirror_head = str(_content(first) or "")
+        req_head = ""
+        for m in req_messages or []:
+            if _is_summary(m):
+                req_head = str(_content(m) or "")
+                break
+        if mirror_head and mirror_head != req_head:
+            return True
+
+        mirror_flat = [
+            m for c in (memory or []) for m in c
+            if not _is_summary(m)
+        ]
+        req_flat = [m for m in (req_messages or []) if not _is_summary(m)]
+        return [_fp(m) for m in mirror_flat] != [_fp(m) for m in req_flat]
 
     @on.llm_request(priority=Priority.LOW)
     async def on_llm_request(self, event: KiraMessageBatchEvent, req: LLMRequest, *_):
@@ -2288,13 +2407,13 @@ class SessionMergerPlugin(BasePlugin):
     @on.step_result(priority=Priority.LOW)
     async def on_step_result_continuous_compress(self, event, *_):
         """每次回复后检查是否需要继续后台压缩（阈值触发）。"""
+        if not self.enabled or not self.engine:
+            return
         from .session_mirror import refresh_mirror
         try:
             await refresh_mirror(getattr(self.ctx, "session_mgr", None))
         except Exception:
             pass
-        if not self.enabled or not self.engine:
-            return
         try:
             sid = getattr(event, "sid", None) or getattr(
                 getattr(event, "session", None), "sid", None

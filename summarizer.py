@@ -184,6 +184,8 @@ class CumulativeSummaryStore:
         self._ensure_loaded()
         import time as _time
 
+        # 刷新插入顺序：同秒并列时裁剪按插入序取最新，原地更新需把键移到末尾
+        self._data.pop(sid, None)
         self._data[sid] = {"summary": summary, "updated_at": int(_time.time())}
 
     def pop(self, sid: str) -> None:
@@ -216,6 +218,17 @@ class CumulativeSummaryStore:
 
     def save(self) -> None:
         self._ensure_loaded()
+        # 全局容量上限：长期多会话只增不减会无限膨胀；按更新时间保留最新 500 条
+        if len(self._data) > 500:
+            def _ts(e):
+                try:
+                    return int((e or {}).get("updated_at") or 0)
+                except Exception:
+                    return 0
+            # 稳定升序 + 取尾部：文件顺序与内存顺序同为「旧→新」，
+            # 同秒并列时按插入先后保留最新者，且 save→reload 后不反转。
+            items = sorted(self._data.items(), key=lambda kv: _ts(kv[1]))
+            self._data = dict(items[-500:])
         try:
             self._path.parent.mkdir(parents=True, exist_ok=True)
             tmp = self._path.with_suffix(".tmp")
