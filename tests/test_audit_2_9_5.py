@@ -88,6 +88,9 @@ async def main():
     sm_mod = load_mod("session_mirror")
     ha_mod = load_mod("hard_reset")
     gr_mod = load_mod("group_resolver")
+    an_mod = load_mod("anchor")
+    cu_mod = load_mod("compat")
+    gq_mod = load_mod("group_agent_queue")
     sum_mod = load_mod("summarizer")
     MergeEngine = me.MergeEngine
 
@@ -226,6 +229,8 @@ async def main():
             replay_d = ev
             break
     check("H-6 sweeper 释放后自动重放排队批次", ok_c and not ok_d and replay_d is not None)
+    check("H-6 重放批次带 _qm_self 标记（兼容 QueueMerge/midflight）",
+          replay_d is not None and (getattr(replay_d, "extra", None) or {}).get("_qm_self") is True)
     await inst.group_queue.release_if_active(gid, reason="cleanup")
     if getattr(inst, "group_queue", None) is not None:
         inst.group_queue.clear_all()
@@ -431,6 +436,64 @@ async def main():
     ch_w = await chunks_of(sid_w)
     head_w = sum_mod.extract_summary_text(str(ch_w[0][0].get("content", "")))
     check("M3 头部已有新摘要时拒绝旧摘要覆盖", head_w == "NEW-HEAD", head_w)
+
+    # ── 9. anchor 模板安全 / compat 目录扫描 / sweeper 不误放新锁 ──
+    from core.prompt_manager import Prompt as _Prompt
+    req_a = types.SimpleNamespace(system_prompt=[
+        _Prompt("T: {{ chat_env['title'] }}", name="chat_env", source="system",
+                render_template=True, chat_env={"title": "G"})
+    ])
+    ev_a = types.SimpleNamespace(
+        sid="qq:gm:1",
+        session=types.SimpleNamespace(session_type="gm", title="群{{ nope }}{% bad %}"),
+        adapter=None,
+    )
+    an_mod.inject_window_anchor(req_a, ev_a, an_mod.DEFAULT_WINDOW_ANCHOR_PROMPT, True)
+    rendered = "\n".join(p.to_string() for p in req_a.system_prompt)
+    check("anchor 标题含 Jinja 语法不崩且按字面量输出",
+          "群{{ nope }}{% bad %}" in rendered)
+    check("anchor 独立 chat_env 动态块（render_template=False）",
+          len(req_a.system_prompt) == 2
+          and getattr(req_a.system_prompt[1], "name", "") == "chat_env"
+          and getattr(req_a.system_prompt[1], "render_template", None) is False)
+
+    fp = WORK / "fake_plugins"
+    for dname, pid in (("ccs_dir", "KiraAI-ContextCondensation"),
+                       ("hist_dir", "history_plugin"),
+                       ("ads_dir", "auto_delete_session")):
+        d = fp / dname
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "manifest.json").write_text(json.dumps({"plugin_id": pid}), encoding="utf-8")
+
+    class _FakePM:
+        plugin_dir = fp
+        plugin_instances = {}
+        def has_plugin(self, pid): return False
+        def is_plugin_enabled(self, pid): return True
+
+    check("compat 目录扫描找到未加载的 CCS",
+          cu_mod.find_ccs_plugin_id(_FakePM()) == "KiraAI-ContextCondensation")
+    check("compat 目录扫描找到 history_plugin",
+          cu_mod._find_plugin_id_on_disk(_FakePM(), (cu_mod.HISTORY_PLUGIN_ID,)) == "history_plugin")
+    check("compat 目录扫描找到 ADS",
+          cu_mod._find_plugin_id_on_disk(_FakePM(), (cu_mod.ADS_PLUGIN_ID,)) == "auto_delete_session")
+
+    gq = gq_mod.GroupAgentQueue(enabled=True, lock_ttl_sec=180, settle_sec=0)
+    ev_x = types.SimpleNamespace(event_id="e_fresh", messages=[types.SimpleNamespace(message_str="x")],
+                                 adapter=None, session=None, supported_elements=["text"])
+    ok_x = await gq.try_begin("qq:all", "qq:dm:1", ev_x)
+    rel_fresh = await gq.release_if_active("qq:all", reason="sweeper", require_expired=True)
+    check("sweeper require_expired=True 不误放未过期新锁",
+          ok_x and rel_fresh is False and gq._states["qq:all"].running)
+    # 延迟到达的旧 update_memory 释放（written_at 早于当前锁 started_at）不误放新锁
+    rel_stale = await gq.release_if_active("qq:all", sid="qq:dm:1", reason="memory_written",
+                                           written_at=time.time() - 5)
+    check("延迟的旧 memory_written 不误放新锁",
+          rel_stale is False and gq._states["qq:all"].running)
+    rel_now = await gq.release_if_active("qq:all", sid="qq:dm:1", reason="memory_written",
+                                         written_at=time.time() + 0.01)
+    check("当前写入的 memory_written 可正常放锁", rel_now is True)
+    await gq.release_if_active("qq:all", reason="cleanup")
 
     print("=" * 60)
     failed = [r for r in RESULTS if not r[1]]

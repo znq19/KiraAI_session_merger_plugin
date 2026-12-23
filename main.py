@@ -1200,7 +1200,7 @@ class SessionMergerPlugin(BasePlugin):
         plugin = self
         orig = self._orig_update_memory
 
-        def _post_write(session):
+        def _post_write(session, written_at: float = 0.0):
             try:
                 if plugin.enabled and plugin.group_queue and plugin.resolver:
                     sid = str(session or "")
@@ -1210,7 +1210,7 @@ class SessionMergerPlugin(BasePlugin):
                         try:
                             loop = asyncio.get_running_loop()
                             loop.create_task(
-                                plugin._on_group_memory_written(sid, gid)
+                                plugin._on_group_memory_written(sid, gid, written_at)
                             )
                         except RuntimeError:
                             pass
@@ -1229,14 +1229,14 @@ class SessionMergerPlugin(BasePlugin):
                     return result
                 finally:
                     # 写失败也要释放组锁，避免整组卡到 TTL
-                    _post_write(session)
+                    _post_write(session, time.time())
         else:
             # 2.x：同步实现保持同步包装（调用方不 await）
             def wrapped_update_memory(session, new_chunk, *args, **kwargs):
                 try:
                     return orig(session, new_chunk, *args, **kwargs)
                 finally:
-                    _post_write(session)
+                    _post_write(session, time.time())
 
         wrapped_update_memory._merger_memory_wrapped = True  # type: ignore
         sm.update_memory = wrapped_update_memory
@@ -1322,6 +1322,7 @@ class SessionMergerPlugin(BasePlugin):
                             gid,
                             reason="ttl_sweeper",
                             schedule_fn=self._schedule_group_drain,
+                            require_expired=True,
                         )
                     except Exception:
                         logger.exception("[MERGER queue] sweeper release failed group=%s", gid)
@@ -1330,7 +1331,7 @@ class SessionMergerPlugin(BasePlugin):
         except Exception:
             logger.exception("[MERGER queue] sweeper crashed")
 
-    async def _on_group_memory_written(self, sid: str, group_id: str):
+    async def _on_group_memory_written(self, sid: str, group_id: str, written_at: float = 0.0):
         # 刚写入的会话立即刷新到镜像（单 sid 一次读），保证随后的组队列重放 /
         # 下一次合并能看到刚落盘的内容；其它会话沿用 TTL/事件失效即可。
         from .session_mirror import refresh_mirror_sid
@@ -1341,7 +1342,8 @@ class SessionMergerPlugin(BasePlugin):
         if not self.group_queue:
             return
         await self.group_queue.on_memory_written(
-            sid, group_id, schedule_fn=self._schedule_group_drain
+            sid, group_id, schedule_fn=self._schedule_group_drain,
+            written_at=written_at,
         )
 
     async def _schedule_group_drain(self, group_id: str):
@@ -1379,6 +1381,10 @@ class SessionMergerPlugin(BasePlugin):
                 adapter=pending.adapter,
                 session=pending.session,
                 messages=list(pending.messages),
+                # _qm_self：sustained-chat / default-chat(z) 的板队合并与 midflight 都把它视为
+                # 「自发布重放」直接放行——原批次被组队列 stop 前可能已被它们登记为
+                # in-flight，不带此标记会被它们再次拦截进 pending（stall 后才恢复）。
+                extra={"_qm_self": True, "ksm_group_replay": True},
             )
             self.group_queue.authorize_event(batch.event_id)
             bus = getattr(self.ctx, "event_bus", None)
