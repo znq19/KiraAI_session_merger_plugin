@@ -593,6 +593,19 @@ async def main():
           and "OLD-SUM-KEEP" in fake_store.get(sid_f1),
           f"head={head_f1[-50:]} store={fake_store.get(sid_f1)[:30]}")
 
+    # P2：重开写回时未生成摘要的成员不得被 pop 掉旧累计 store
+    _st_data = {"a": "OLD-A"}
+    _fake_store = types.SimpleNamespace(
+        data=_st_data,
+        set=lambda k, v: _st_data.__setitem__(k, v),
+        pop=lambda k: _st_data.pop(k, None),
+        save=lambda: None,
+    )
+    _eng_p2 = types.SimpleNamespace(cumulative_summary=True, summary_store=_fake_store)
+    me.MergeEngine._update_store_after_reset(_eng_p2, ["a", "b"], {"a": ""})
+    check("P2 未生成摘要成员保留旧 store（不提前 pop）",
+          _st_data.get("a") == "OLD-A" and "b" not in _st_data, _st_data)
+
     print("=" * 60)
     failed = [r for r in RESULTS if not r[1]]
     print(f"TOTAL {len(RESULTS) - len(failed)}/{len(RESULTS)} passed")

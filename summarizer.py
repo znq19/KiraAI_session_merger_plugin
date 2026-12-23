@@ -216,6 +216,17 @@ class CumulativeSummaryStore:
 
     def save(self) -> None:
         self._ensure_loaded()
+        # 全局容量上限：长期多会话只增不减会无限膨胀；按更新时间保留最新 500 条
+        if len(self._data) > 500:
+            def _ts(e):
+                try:
+                    return int((e or {}).get("updated_at") or 0)
+                except Exception:
+                    return 0
+            items = list(self._data.items())
+            items.reverse()
+            items.sort(key=lambda kv: _ts(kv[1]), reverse=True)
+            self._data = dict(items[:500])
         try:
             self._path.parent.mkdir(parents=True, exist_ok=True)
             tmp = self._path.with_suffix(".tmp")

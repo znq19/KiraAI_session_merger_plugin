@@ -1174,7 +1174,8 @@ class MergeEngine:
                         sid, delay=self.background_merge_retry_interval_sec
                     )
         finally:
-            self._background_merge_tasks.pop(sid, None)
+            if self._background_merge_tasks.get(sid) is asyncio.current_task():
+                self._background_merge_tasks.pop(sid, None)
 
     def _schedule_self_compress(self, sid):
         """安排对过长拼接版的后台自压缩。"""
@@ -1220,7 +1221,8 @@ class MergeEngine:
             if self.enable_summary_logging and self.logger:
                 self.logger.info("[摘要调试] [自压缩] %s 异常（静默）: %s", sid, e)
         finally:
-            self._background_merge_tasks.pop(sid, None)
+            if self._background_merge_tasks.get(sid) is asyncio.current_task():
+                self._background_merge_tasks.pop(sid, None)
 
     async def post_reply_continuous_compress(self, current_sid: str):
         """每次回复后检查当前合并组成员是否需要继续后台压缩。"""
@@ -1553,12 +1555,13 @@ class MergeEngine:
         if not (self.cumulative_summary and self.summary_store is not None):
             return
         try:
+            # 只写入本次真正生成的摘要；某成员没生成出新摘要（async 模式 /
+            # 未就绪 / 生成失败）时保留旧累计 store，交由后续 base 对账与续写，
+            # 避免在硬重开（头部已剥掉）时把旧累计摘要提前 pop 丢光。
             for s in sids:
                 final = (finals.get(s) or "").strip()
                 if final:
                     self.summary_store.set(s, final)
-                else:
-                    self.summary_store.pop(s)
             self.summary_store.save()
         except Exception:
             pass
@@ -1713,7 +1716,8 @@ class MergeEngine:
                             "[MERGER summary] async write failed sid=%s", sid
                         )
                 finally:
-                    self._summary_tasks.pop(sid, None)
+                    if self._summary_tasks.get(sid) is asyncio.current_task():
+                        self._summary_tasks.pop(sid, None)
 
             self._summary_tasks[sid] = asyncio.create_task(_run())
 
