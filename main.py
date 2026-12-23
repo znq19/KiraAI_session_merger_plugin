@@ -1288,9 +1288,11 @@ class SessionMergerPlugin(BasePlugin):
         logger.info("[MERGER] session cleared/deleted: summary state dropped sid=%s", sid)
 
     async def _on_group_memory_written(self, sid: str, group_id: str):
-        from .session_mirror import refresh_mirror
+        # 刚写入的会话立即刷新到镜像（单 sid 一次读），保证随后的组队列重放 /
+        # 下一次合并能看到刚落盘的内容；其它会话沿用 TTL/事件失效即可。
+        from .session_mirror import refresh_mirror_sid
         try:
-            await refresh_mirror(getattr(self.ctx, "session_mgr", None))
+            await refresh_mirror_sid(getattr(self.ctx, "session_mgr", None), sid)
         except Exception:
             pass
         if not self.group_queue:

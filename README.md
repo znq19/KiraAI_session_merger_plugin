@@ -384,7 +384,7 @@ A：会删除旧记录。但摘要保留了关键信息。担心的话先用 sof
 - **🔴 无摘要硬重开修复**：`_estimate_group_tokens` / `_should_compress_continuously` 统一复用 `count_messages_tokens`（dict 消息也计 reasoning_content / list-text / tool_calls JSON），预检与真实合并口径一致；sync 未生成出摘要的成员（immediate 超时 / append 未就绪）一律补写 async 摘要，不再静默丢历史；`_summarize_members` 超时改为收集已完成成员的部分结果。
 - **🟠 3.5.x 适配**：`SessionMirror` 改为增量刷新（先拉元数据 `include_content=False` + 轻量计数，只对 updated_at/chunk 数变化的会话读 content，通常每轮 1 个）；过滤 `kind != "im"` 的会话（排除 `subagent:dm:*`），`GroupResolver` 同样拒绝 `subagent`  adapter；`_mirror_req_mismatch` 两侧都忽略 SUMMARY_MARKER（不再每次请求都判不一致强制刷新）。
 - **🟡 其他**：`_preheat_pending` 增加谱系号（重开/清空后旧预热结果被拒绝）；`session_send` 工具描述改为改工具实例属性（3.5.x `to_list()` 每次新建 dict，旧写法是空操作）；`on_step_result_continuous_compress` 先判 enabled 再刷新镜像；`run_all.sh` 不再用 `| tail -1` 吞退出码，失败会真实非零退出。
-- **测试**：新增 `tests/test_audit_2_9_5.py`（23 项：组队列真加载/自动重放、原子硬重开、增量镜像、subagent 过滤、计数口径、头校验、谱系拒绝、镜像对账）；3.5.2 全量 10 套件通过，2.34.8 9 套件通过（新套件 3.x 专属 SKIP）。
+- **测试**：新增 `tests/test_audit_2_9_5.py`（25 项：组队列真加载/自动重放/terminate 复原、原子硬重开、增量镜像、subagent 过滤、计数口径、头校验、谱系拒绝、镜像对账）；3.5.2 全量 10 套件通过，2.34.8 9 套件通过（新套件 3.x 专属 SKIP）。
 
 ### 2.9.4
 

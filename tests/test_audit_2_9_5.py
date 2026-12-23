@@ -200,6 +200,9 @@ async def main():
     if getattr(inst, "group_queue", None) is not None:
         inst.group_queue.clear_all()
     await pm.terminate(pid)
+    check("H-5 terminate 后 update_memory 复原（不再 wrap）",
+          not getattr(sm.update_memory, "_merger_memory_wrapped", False))
+    check("H-5 terminate 后 group_queue 置空", getattr(inst, "group_queue", None) is None)
 
     # ── 2. M-5 计数口径统一（dict 消息也计 reasoning/list/tool_calls）──
     msg = {
