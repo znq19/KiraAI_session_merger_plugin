@@ -487,9 +487,10 @@ async def flush_deferred(sm, defer: Optional[list], logger=None) -> int:
     if not defer:
         return 0
     n = 0
-    ops = list(defer)
-    defer.clear()
-    for op in ops:
+    # 逐条出队：中途被取消（CancelledError）时未处理项仍留在队列，下次可重放；
+    # 单项失败按旧语义丢弃（记日志后继续），避免同一条毒操作无限重试。
+    while defer:
+        op = defer[0]
         try:
             kind = op[0]
             if kind == "hard_reset":
@@ -508,11 +509,16 @@ async def flush_deferred(sm, defer: Optional[list], logger=None) -> int:
                 await sm.update_session(sid, content=chunks)
                 invalidate_mirror(sm, sid)
             else:
+                defer.pop(0)
                 if logger:
                     logger.warning("[MERGER] 未知延迟写操作 %s，跳过", kind)
                 continue
+            defer.pop(0)
             n += 1
+        except asyncio.CancelledError:
+            raise
         except Exception as e:  # noqa: BLE001
+            defer.pop(0)
             if logger:
                 logger.exception("[MERGER] 延迟写冲刷失败 op=%s: %s", op[0], e)
     return n

@@ -1463,11 +1463,18 @@ class MergeEngine:
         except Exception:
             return True
 
-    def _resolve_base(self, sid: str, group_id: str, head_text: str) -> str:
-        """累计 base：store 与记忆头部对账；非累积模式仅降级窗口复用（旧语义）。"""
+    def _resolve_base(
+        self, sid: str, group_id: str, head_text: str, preserve_store: bool = False
+    ) -> str:
+        """累计 base：store 与记忆头部对账；非累积模式仅降级窗口复用（旧语义）。
+
+        preserve_store：调用方已知本会话刚被硬重开写过（镜像可能刚被 invalidate），
+        即使镜像暂时读不到内容也不能据此 pop 掉累计摘要 store。
+        """
         if self.cumulative_summary and self.summary_store is not None:
+            has_msgs = True if preserve_store else self._session_has_messages(sid)
             return self.summary_store.sync_with_head(
-                sid, head_text, session_has_messages=self._session_has_messages(sid)
+                sid, head_text, session_has_messages=has_msgs
             )
         now = time.time()
         last_reset = self._soft_state._last_reset.get(group_id, 0)
@@ -1620,13 +1627,20 @@ class MergeEngine:
         return finals
 
     def _schedule_async_summaries(
-        self, dropped_map: dict, group_id: str, head_map: Optional[dict] = None
+        self,
+        dropped_map: dict,
+        group_id: str,
+        head_map: Optional[dict] = None,
+        expected_heads: Optional[dict] = None,
     ):
         """
         async 模式：hard 重开已完成（各 sid 带旧累计 base 先行），
         后台生成增量摘要并合并补写各 sid 记忆首部。
         """
         head_map = head_map or {}
+        # 重开写回后记忆里应存在的头部：hard+async 已剥头 → ""；delta 补写 → 已写入的
+        # final。不传则沿用旧语义（None 表示用 base 作期望头）。
+        expected_heads = expected_heads or {}
 
         for sid, dropped in dropped_map.items():
             old = self._summary_tasks.get(sid)
@@ -1664,10 +1678,11 @@ class MergeEngine:
                         return
                     # 写回：锁内只做「读头校验 + 覆写」，绝不在锁内 await LLM
                     # （threading.Lock 在事件循环里等待 LLM 会阻塞整个 loop）
+                    expected = expected_heads.get(sid, base)
                     for _attempt in range(2):
                         async with self._async_reset_lock(group_id):
                             applied, cur_head = await self._write_summary_head_safe(
-                                sid, base, final
+                                sid, expected, final
                             )
                             if applied:
                                 self._update_store_after_reset([sid], {sid: final})
@@ -1678,10 +1693,15 @@ class MergeEngine:
                                     )
                                 return
                         # 锁外：期间又发生过重开 → 以当前头部为准重新对齐并再合并一次
-                        new_base = self._resolve_base(sid, group_id, cur_head)
+                        # preserve_store：硬重开刚写完，镜像可能被 invalidate，
+                        # 不能因读不到内容就把累计 store 清掉（那会丢旧累计摘要）。
+                        new_base = self._resolve_base(
+                            sid, group_id, cur_head, preserve_store=True
+                        )
                         if (new_base or "") == (base or ""):
                             return  # 头部反复变化，放弃本轮补写（下轮对账修复）
                         base = new_base
+                        expected = cur_head or ""
                         final = await self._merge_final(sid, base, delta)
                         if not final:
                             return
@@ -1730,6 +1750,28 @@ class MergeEngine:
             t = tasks.pop(sid, None)
             if t is not None and not t.done():
                 t.cancel()
+        # 谱系只增不删会随短命会话缓慢增长：超过上限时清理无在飞任务/无 pending
+        # 且未持重置锁的旧条目（保留当前 sid 与所有仍可能被任务校验的 sid）。
+        if len(self._reset_gen) > 1024:
+            active = (
+                set(self._summary_tasks)
+                | set(self._preheat_tasks)
+                | set(self._background_merge_tasks)
+                | set(self._preheat_pending)
+                | {sid}
+            )
+            for _k in list(self._reset_gen):
+                if len(self._reset_gen) <= 1024:
+                    break
+                if _k in active:
+                    continue
+                try:
+                    lk = self._reset_locks.get(_k)
+                except Exception:
+                    lk = None
+                if lk is not None and lk.locked():
+                    continue
+                self._reset_gen.pop(_k, None)
 
     async def manual_reset_with_summary(self, current_sid: str) -> dict:
         """
@@ -1819,7 +1861,12 @@ class MergeEngine:
                 async_map[_sid] = _delta
                 async_heads[_sid] = finals.get(_sid, "")
         if async_map:
-            self._schedule_async_summaries(async_map, group_id, async_heads)
+            # missing（未生成摘要，hard 重开剥头）→ 期望 ""；deltas（已写 finals）
+            # → 期望已写入的 final。
+            manual_expected = {_s: finals.get(_s, "") for _s in async_map}
+            self._schedule_async_summaries(
+                async_map, group_id, async_heads, expected_heads=manual_expected
+            )
 
         # 手动重开后：清除组级动态 keep，记录重开时间（节流自动重开）
         try:
@@ -1996,11 +2043,18 @@ class MergeEngine:
                 if to_schedule:
                     if self.enable_summary_logging and self.logger:
                         self.logger.info("[摘要调试] 调度后台摘要任务: %s", list(to_schedule.keys()))
-                    self._schedule_async_summaries(to_schedule, async_group_id, head_map)
+                    # async 模式 hard 重开不写摘要头（head 已被剥掉）→ 期望头为 ""
+                    self._schedule_async_summaries(
+                        to_schedule, async_group_id, head_map,
+                        expected_heads={_s: "" for _s in to_schedule},
+                    )
                 if delta_schedule:
                     if self.enable_summary_logging and self.logger:
                         self.logger.info("[摘要调试] 收割后补写 delta: %s", list(delta_schedule.keys()))
-                    self._schedule_async_summaries(delta_schedule, async_group_id, delta_heads)
+                    self._schedule_async_summaries(
+                        delta_schedule, async_group_id, delta_heads,
+                        expected_heads=dict(delta_heads),
+                    )
 
         # sync 模式下未生成出摘要的成员（append 策略未就绪 / immediate 生成超时）：
         # 一律走 async 补写，避免「无摘要硬重开」把 dropped 历史静默丢掉。
@@ -2013,7 +2067,10 @@ class MergeEngine:
             async_sids = set(sync_missing.keys()) & reset_sids
             if async_sids:
                 async_map = {s: sync_missing[s] for s in async_sids}
-                self._schedule_async_summaries(async_map, group_id, head_map)
+                self._schedule_async_summaries(
+                    async_map, group_id, head_map,
+                    expected_heads={_s: "" for _s in async_map},
+                )
         # 收割命中但锚点后仍有新增的成员：只补差量（base=已写入的收割摘要）
         if sync_deltas:
             delta_sids = set(sync_deltas.keys()) & reset_sids
@@ -2024,5 +2081,8 @@ class MergeEngine:
                     delta_heads[_s] = sync_finals.get(_s, "")
                 if self.enable_summary_logging and self.logger:
                     self.logger.info("[摘要调试] sync 收割后补写 delta: %s", list(delta_map.keys()))
-                self._schedule_async_summaries(delta_map, group_id, delta_heads)
+                self._schedule_async_summaries(
+                    delta_map, group_id, delta_heads,
+                    expected_heads=dict(delta_heads),
+                )
         return ok

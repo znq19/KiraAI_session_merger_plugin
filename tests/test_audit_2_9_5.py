@@ -494,6 +494,92 @@ async def main():
                                          written_at=time.time() + 0.01)
     check("当前写入的 memory_written 可正常放锁", rel_now is True)
     await gq.release_if_active("qq:all", reason="cleanup")
+    check("compat 空 plugin_dir 不扫 CWD",
+          cu_mod._find_plugin_id_on_disk(types.SimpleNamespace(plugin_dir="", has_plugin=lambda p: False), ("X",)) is None)
+
+    # ── 10. F3 flush_deferred 取消安全（逐条出队，未处理项留在队列）──
+    saved_flush = sm_mod._flush_hard_reset
+    async def _cancel_first(*a, **k):
+        raise asyncio.CancelledError()
+    sm_mod._flush_hard_reset = _cancel_first
+    dq = [("hard_reset", "qq:gm:990001", 1, None, True),
+          ("hard_reset", "qq:gm:990002", 1, None, True)]
+    got_cancel = False
+    try:
+        await sm_mod.flush_deferred(sm, dq)
+    except asyncio.CancelledError:
+        got_cancel = True
+    sm_mod._flush_hard_reset = saved_flush
+    check("F3 flush 取消时未处理项保留（不丢剩余写）", got_cancel and len(dq) == 2, f"cancel={got_cancel} left={len(dq)}")
+
+    # ── 11. F1 镜像缺条目 ≠ 空会话；hard+async 期望头为空不丢旧累计摘要 ──
+    sid_f1 = "qq:gm:990101"
+    await seed(sid_f1, 2, "f1")
+    sm_mod.invalidate_mirror(sm, sid_f1)  # 模拟刚硬重开写完后的镜像失效
+    # _resolve_base(preserve_store=True) 在镜像缺失时仍保留累计 store
+    tmp_store = types.SimpleNamespace(data={"qq:gm:990101": "KEEP-ME"},
+        sync_with_head=lambda sid, head, session_has_messages=True: ("KEEP-ME" if session_has_messages else ""))
+    eng_keep = types.SimpleNamespace(summary_store=tmp_store, cumulative_summary=True,
+        _session_has_messages=lambda sid: False)
+    kept_base = MergeEngine._resolve_base(eng_keep, sid_f1, "qq:all_merged", "", preserve_store=True)
+    check("F1 镜像缺失时 _resolve_base(preserve_store=True) 保留 store",
+          kept_base == "KEEP-ME", kept_base)
+
+    class _FakeStore:
+        def __init__(self):
+            self.data = {"qq:gm:990101": "OLD-SUM-KEEP"}
+        def get(self, sid): return self.data.get(sid, "")
+        def set(self, sid, v): self.data[sid] = v
+        def pop(self, sid): self.data.pop(sid, None)
+        def save(self): pass
+        def sync_with_head(self, sid, head, session_has_messages=True):
+            if head:
+                self.data[sid] = head
+            elif not session_has_messages:
+                self.data.pop(sid, None)
+            return self.data.get(sid, "")
+
+    fake_store = _FakeStore()
+    eng_f1 = MergeEngine(
+        session_mgr=sm, resolver=resolver,
+        timeline=types.SimpleNamespace(build=lambda *a, **k: []),
+        observe_pool=None, max_merged_chunks=10, merge_token_limit=999999,
+        merge_keep_turns=2, merge_reset_mode="hard", merge_check_interval_sec=0,
+        chars_per_token=2.0, max_merge_sessions=8, ctx=ctx,
+        summarize_mode="async", summarize_model="", summarize_timeout_sec=5.0,
+        enable_summary_logging=False, summary_store=fake_store, cumulative_summary=True,
+        write_through=True, merge_order_mode="time", merge_trigger_mode="tokens",
+        merge_trigger_rounds=0, preheat_ratio=0.0, sync_wait_timeout=0,
+        continuous_merge_strategy="append_then_merge", background_merge_timeout_sec=5.0,
+        merge_timeout_sec=5.0, enable_window_anchor=False, logger=None,
+    )
+    # 硬重开后：记忆头部为空（只有保留轮次），store 仍保存旧累计摘要
+    await sm.update_session(sid_f1, content=[[{"role": "user", "content": "q1"},
+                                               {"role": "assistant", "content": "a1"}]])
+    sm_mod.invalidate_mirror(sm, sid_f1)
+    orig_sum = me.summarize_history
+    async def _fake_sum(*a, **k): return "DELTA-NEW"
+    orig_merge = eng_f1._merge_final
+    async def _fake_merge(sid, base, delta): return f"{base}|{delta}" if base else (delta or "")
+    me.summarize_history = _fake_sum
+    eng_f1._merge_final = _fake_merge
+    eng_f1._schedule_async_summaries(
+        {sid_f1: [{"role": "user", "content": "old dropped"}]},
+        "qq:all_merged",
+        {sid_f1: "OLD-SUM-KEEP"},
+        expected_heads={sid_f1: ""},
+    )
+    t_f1 = eng_f1._summary_tasks.get(sid_f1)
+    if t_f1 is not None:
+        await t_f1
+    me.summarize_history = orig_sum
+    eng_f1._merge_final = orig_merge
+    ch_f1 = await chunks_of(sid_f1)
+    head_f1 = str(ch_f1[0][0].get("content", "")) if ch_f1 and ch_f1[0] else ""
+    check("F1 hard+async 旧累计摘要保留并成功写入空摘要头",
+          "OLD-SUM-KEEP" in head_f1 and "DELTA-NEW" in head_f1
+          and "OLD-SUM-KEEP" in fake_store.get(sid_f1),
+          f"head={head_f1[-50:]} store={fake_store.get(sid_f1)[:30]}")
 
     print("=" * 60)
     failed = [r for r in RESULTS if not r[1]]

@@ -21,7 +21,10 @@ def _find_plugin_id_on_disk(plugin_mgr, candidate_ids, fuzzy_token: str = "") ->
     """3.x 按 os.listdir 逐个 load+init：排在后面的插件在 initialize 时可能还没被发现。
     扫描 plugins 目录的 manifest.json 找 plugin_id，提前禁用即可与加载顺序无关。"""
     try:
-        pdir = Path(getattr(plugin_mgr, "plugin_dir", "") or "")
+        raw_dir = str(getattr(plugin_mgr, "plugin_dir", "") or "").strip()
+        if not raw_dir:
+            return None  # 缺属性时不要退化成 Path("") == CWD 扫描
+        pdir = Path(raw_dir)
         if not pdir.is_dir():
             return None
         for child in pdir.iterdir():
