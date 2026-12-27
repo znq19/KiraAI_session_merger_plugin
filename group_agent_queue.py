@@ -128,6 +128,46 @@ class GroupAgentQueue:
         if event_id:
             self._authorized_event_ids.discard(str(event_id))
 
+    async def enqueue_if_busy(
+        self,
+        group_id: str,
+        sid: str,
+        event,
+    ) -> bool:
+        """3.5.5+ im_batch_received 早期入队：组忙时直接入队并返回 True（调用方 stop）。
+
+        不占用组锁、不消费重放授权；组空闲返回 False，交由 on_im_batch_message 原路径
+        try_begin 占锁（保持原有 LOW 优先级下"只有批次仍会继续才占锁"的安全语义）。
+        """
+        if not self.enabled or not group_id or not sid:
+            return False
+        eid = str(getattr(event, "event_id", "") or "")
+        if eid and eid in self._authorized_event_ids:
+            return False
+        now = time.time()
+        async with self._lock:
+            st = self._state(group_id)
+            if st.running and self._expired(st, now):
+                self._log(
+                    "[MERGER queue] lock TTL expired group=%s was sid=%s, force release",
+                    group_id,
+                    st.active_sid,
+                )
+                st.running = False
+                st.active_sid = ""
+                st.active_event_id = ""
+            if not st.running:
+                return False
+            self._enqueue_locked(st, group_id, sid, event, now)
+            self._log(
+                "[MERGER queue] early enqueue busy group=%s active=%s; sid=%s qlen=%d",
+                group_id,
+                st.active_sid,
+                sid,
+                len(st.queue),
+            )
+            return True
+
     async def try_begin(
         self,
         group_id: str,
