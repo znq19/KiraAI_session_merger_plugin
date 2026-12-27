@@ -6,6 +6,16 @@ from pathlib import Path
 from typing import Dict, List, Optional
 
 from core.plugin import BasePlugin, logger, on, Priority, register
+
+def _on_batch_received(priority=Priority.LOW):
+    """3.5.5+ 的 @on.im_batch_received；旧框架没有该钩子时退化为无注册。"""
+    deco = getattr(on, "im_batch_received", None)
+    if deco is None:
+        return lambda func: func
+    return deco(priority=priority)
+
+
+
 from core.provider import LLMRequest
 from core.chat.message_utils import KiraMessageBatchEvent, KiraMessageEvent, KiraIMSentResult
 
@@ -1460,6 +1470,42 @@ class SessionMergerPlugin(BasePlugin):
             return False
 
     @on.im_batch_message(priority=Priority.LOW)
+    @_on_batch_received(priority=Priority.LOW)
+    async def on_batch_received_group_queue(self, event: KiraMessageBatchEvent, *_):
+        """3.5.5+：在会话轮次锁/Prepare 之前，组忙时提前入队并 stop 本批次。
+
+        只做「已确定组忙」的提前入队；组空闲时放行，由 on_im_batch_group_queue
+        在 LOW 优先级走原 try_begin 占锁（避免在 Prepare 前占锁后被其它插件 stop
+        而干等 TTL）。入队语义与原有路径完全一致（messages/session/adapter 保留）。
+        """
+        try:
+            if not self.enabled or not self.group_queue or not self.resolver:
+                return
+            if not self.enable_group_agent_queue:
+                return
+            if getattr(event, "is_stopped", False):
+                return
+            _extra = getattr(event, "extra", None) or {}
+            if (_extra.get("_subagent_stub") or getattr(event, "is_subagent_stub", False)
+                    or _extra.get("_qm_self") or _extra.get("merger_handoff")):
+                return
+            sid = getattr(event, "sid", None) or ""
+            if not sid:
+                return
+            gid = self.resolver.resolve_group_id(sid)
+            if not gid:
+                return
+            if await self.group_queue.enqueue_if_busy(gid, sid, event):
+                event.stop()
+                logger.info(
+                    "[MERGER queue] early deferred batch sid=%s group=%s event=%s",
+                    sid,
+                    gid,
+                    getattr(event, "event_id", ""),
+                )
+        except Exception:
+            logger.exception("[MERGER queue] on_batch_received failed")
+
     async def on_im_batch_group_queue(self, event: KiraMessageBatchEvent):
         """
         合并组串行：组内已有 agent 时，本 batch 入队并 stop，

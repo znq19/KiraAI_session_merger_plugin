@@ -2,7 +2,7 @@
 
 [![Ask DeepWiki](https://deepwiki.com/badge.svg)](https://deepwiki.com/znq19/KiraAI_session_merger_plugin)
 
-**版本 2.9.5** · 适用于 KiraAI `core >= 2.29.6`（含 v2.34.2、3.0 全系列）
+**版本 2.9.6** · 适用于 KiraAI `core >= 2.29.6`（含 v2.34.2、3.0 全系列）
 
 > 装上它，你的 AI 在哪个群、哪个私聊都是**同一个人**——记得跨会话的经历，分得清"现在在跟谁说话"。
 >
@@ -376,6 +376,12 @@ A：会删除旧记录。但摘要保留了关键信息。担心的话先用 sof
 
 <details>
 <summary><strong>更新日志 Changelog</strong></summary>
+
+### 2.9.6
+
+- **适配 KiraAI v3.5.5 `on.im_batch_received`**：新增特性探测的早期钩子（旧框架无该钩子时零注册）。组锁已被占用时，新批次在**会话轮次锁 / Prepare 之前**直接入队并 `stop()`（`GroupAgentQueue.enqueue_if_busy`，不占锁、不消费重放授权）；组空闲时仍由原 `on.im_batch_group_queue(LOW)` 的 `try_begin` 占锁，保持「只有批次仍会继续才占锁」的安全语义。排队批次不再先做图片压缩/格式化。
+- 新增 `tests/test_early_enqueue.py` 覆盖早期入队/空闲不占锁/重放授权不拦截。
+- 版本 2.9.5 → 2.9.6
 
 ### 2.9.5
 
